@@ -27,6 +27,7 @@ These guides are also published at [cpui.io](https://cpui.io).
 | Document | What it covers |
 |---|---|
 | [Design](design.md) | What CPUI is for, how a frame works, and the principles behind the API |
+| [Architecture](architecture.md) | For contributors: how the crates and modules divide the work, the frame pipeline, partial redraw, the renderer and the platform layer |
 | [Performance](performance.md) | Performance budgets, memory use, and a comparison with other frameworks |
 | [Roadmap](roadmap.md) | Platform support and planned work |
 | [Versioning](versioning.md) | Version numbers, which changes are breaking, and how APIs are deprecated |
