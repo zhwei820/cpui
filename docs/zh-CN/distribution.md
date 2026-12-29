@@ -335,6 +335,7 @@ targets:
 - `OTHER_LDFLAGS` 列出 Rust 库及其使用的系统库。运行 `cargo rustc --lib --target aarch64-apple-ios -- --print native-static-libs` 可得到自己 crate 所需的列表。
 - 构建阶段在编译前运行。它将 Xcode 的平台和架构映射为 Rust 目标，逐一构建，再合并为一个库。Cargo 需要读写工程以外的文件，因此必须关闭脚本沙盒。
 - 全屏应用必须在工程的 `info` 部分设置 `UILaunchScreen`。缺少该项时，iOS 会以带黑边的兼容模式运行应用。
+- 在同一部分把 `CADisableMinimumFrameDurationOnPhone` 设为 `true`，120 Hz 屏幕的 iPhone 才能以高于 60 Hz 播放动画。CPUI 请求 120 Hz，iOS 只在设置了这个键时给予。iPad 不需要该键；低电量模式下所有设备都限制在 60 Hz。
 - 部署目标为 16.0，即 CPUI 支持的最低 iOS 版本。Xcode 会将其传给 Cargo。
 
 ### 构建和运行
@@ -383,6 +384,7 @@ CPUI 仓库中的 `tools/mobile-gallery/android` 就是这样的工程，用于�
 - 窗口始终占满屏幕。`Options::size`、`position`、`min_size`、`max_size`、`always_on_top` 和 `icon` 不生效，内容会避开系统栏、刘海和键盘。
 - 应用进入后台时，窗口和渲染器会被释放。界面状态会保留，回到前台时重建窗口。
 - 只有清单中的 Activity 为 `dev.cpui.CpuiActivity` 时，文字输入才通过系统键盘及其输入法。使用原生 `NativeActivity` 时仍能收到按键事件，但无法输入拼音等需要组字的文字。
+- 只有清单中的 Activity 为 `dev.cpui.CpuiActivity` 时，返回键或返回手势才会像 Escape 一样关闭打开的对话框、菜单等弹层，否则直接退出应用。
 - 字母键盘的联想和自动更正已关闭，与 iOS 相同。
 - `ui.show_file_dialog` 暂时没有结果。
 

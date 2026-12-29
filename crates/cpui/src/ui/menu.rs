@@ -5,13 +5,15 @@ use std::ops::Range;
 use std::time::Duration;
 
 use super::collapsible::ARROW;
-use super::{Element, IconSource, Kind, Response, Ui, Widget};
+use super::indicator;
+use super::{Element, IconSource, Kind, OverlayPlace, Response, Ui, Widget};
 use crate::action::{Action, ActionKey};
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::{Key, KeySet, Shortcut};
 use crate::layout::{FLOAT_GAP, Place, Side};
 use crate::style::{Align, Style};
+use cpui_render::Rect;
 
 /// A menu item, declared with [`Ui::menu_item`] and set up through [`Element`].
 ///
@@ -34,12 +36,20 @@ pub struct MenuItem {
 }
 
 /// The submenus of a menu panel, kept between frames.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct MenuState {
-    /// The row whose submenu is open.
+    /// The row whose submenu is open, and its panel.
     open: Option<Id>,
+    panel: Option<Id>,
     /// The row under the pointer that has already opened or closed a submenu.
     acted: Option<Id>,
+    /// The last pointer point on the open row: the apex of the triangle whose near edge is the
+    /// open panel's edge facing the row, through which the pointer may travel to that panel.
+    anchor: Option<(f32, f32)>,
+    /// The row the moving highlight is on.
+    active: Option<Id>,
+    /// The pointer position last pass, to tell its movement from keyboard focus.
+    pointer: Option<(f32, f32)>,
 }
 
 /// The menu panel being declared.
@@ -48,6 +58,8 @@ pub(super) struct MenuScope {
     state: MenuState,
     /// The row under the pointer this pass.
     hovered: Option<Id>,
+    /// The row with keyboard focus this pass.
+    focused: Option<Id>,
     /// Whether a submenu in this panel took Left or Right this pass.
     left_consumed: bool,
     right_consumed: bool,
@@ -98,6 +110,8 @@ pub(super) struct MenuRow {
     pub(super) action: Option<ActionKey>,
     /// Whether this row opens a submenu, and whether it is currently open.
     pub(super) submenu: Option<bool>,
+    /// `None` keeps the menu open for what toggles or opens a submenu.
+    pub(super) keep_open: Option<bool>,
 }
 
 /// The least width of a menu, in logical pixels.
@@ -106,9 +120,11 @@ pub(super) const MENU_MIN_WIDTH: f32 = 192.0;
 const SHORTCUT_GAP: f32 = 16.0;
 /// Size of the check at the end of a chosen row.
 const CHECK: (f32, f32) = (10.0, 8.0);
-/// How long the pointer rests on another row before it takes over from an open submenu, so that
-/// moving across rows toward the submenu keeps it open.
+/// How long the pointer rests on another row before it takes over from an open submenu.
 const SWITCH_DELAY: Duration = Duration::from_millis(300);
+/// How long the pointer may travel through the triangle toward an open submenu's panel before
+/// another row takes over anyway.
+const TRAVEL_LIMIT: Duration = Duration::from_millis(600);
 
 /// The check at the end of a chosen or switched-on row, in the accent color, a part of the row.
 pub(super) fn check_mark(ui: &mut Ui<'_>) {
@@ -119,6 +135,43 @@ pub(super) fn check_mark(ui: &mut Ui<'_>) {
         p.line((4.0, 7.0), (9.0, 1.0), 1.5, c);
     });
     ui.part_of_parent();
+}
+
+/// Whether the pointer at `to`, having moved from `from`, is inside the triangle between the
+/// point `anchor` on the open row and the near edge of `panel`, and moving toward the panel.
+fn heading_to_panel(anchor: (f32, f32), panel: Rect, from: (f32, f32), to: (f32, f32)) -> bool {
+    if panel.w <= 0.0 || panel.h <= 0.0 {
+        return false;
+    }
+    // The side the panel was laid out on decides which edge faces the row.
+    let right = panel.x + panel.w / 2.0 > anchor.0;
+    let toward = if right { to.0 - from.0 } else { from.0 - to.0 };
+    if toward <= 0.0 {
+        return false;
+    }
+    let near = if right { panel.x } else { panel.right() };
+    let (top, bottom) = ((near, panel.y), (near, panel.bottom()));
+    let cross = |a: (f32, f32), b: (f32, f32), p: (f32, f32)| {
+        (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+    };
+    let (d1, d2, d3) = (
+        cross(anchor, top, to),
+        cross(top, bottom, to),
+        cross(bottom, anchor, to),
+    );
+    (d1 >= 0.0 && d2 >= 0.0 && d3 >= 0.0) || (d1 <= 0.0 && d2 <= 0.0 && d3 <= 0.0)
+}
+
+/// The rectangle of `item` relative to `container`, as laid out last pass.
+fn content_rect(ui: &Ui<'_>, container: Id, item: Id) -> Option<Rect> {
+    let outer = ui.ctx.full_rect_of(container)?;
+    let inner = ui.ctx.full_rect_of(item)?;
+    Some(Rect::new(
+        inner.x - outer.x,
+        inner.y - outer.y,
+        inner.w,
+        inner.h,
+    ))
 }
 
 impl<'a> Ui<'a> {
@@ -225,7 +278,7 @@ impl<'a> Ui<'a> {
     /// count for an outer popover or menu unless the caller propagates it.
     pub(super) fn menu_panel<R>(
         &mut self,
-        place: Place,
+        place: impl Into<OverlayPlace>,
         style: impl FnOnce(Style) -> Style,
         role: accesskit::Role,
         f: impl FnOnce(&mut Ui<'a>) -> R,
@@ -234,7 +287,7 @@ impl<'a> Ui<'a> {
         let style = style(self.panel_style(4.0).gap(0).rounded(radius));
         let mut slot = None;
         let mut f = Some(f);
-        let outcome = self.menu_panel_inner(place, style, role, &mut |ui| {
+        let outcome = self.menu_panel_inner(place.into(), style, role, &mut |ui| {
             if let Some(f) = f.take() {
                 slot = Some(f(ui));
             }
@@ -244,7 +297,7 @@ impl<'a> Ui<'a> {
 
     fn menu_panel_inner(
         &mut self,
-        place: Place,
+        place: OverlayPlace,
         style: Style,
         role: accesskit::Role,
         f: &mut dyn FnMut(&mut Ui<'a>),
@@ -257,7 +310,7 @@ impl<'a> Ui<'a> {
         let reserve = self.local(key, || false);
         let icons = std::mem::replace(&mut self.menu_icons, (reserve, false));
         let (((), id, node), scope) =
-            self.menu_scope(panel_id, |ui| ui.panel_layer(place, style, FLOAT_GAP, f));
+            self.menu_scope(panel_id, |ui| ui.menu_body(panel_id, place, style, f));
         let (_, seen) = std::mem::replace(&mut self.menu_icons, icons);
         if seen != reserve {
             self.local_mut(key, || false, |kept| *kept = seen);
@@ -269,6 +322,28 @@ impl<'a> Ui<'a> {
             left_consumed: scope.left_consumed,
             right_consumed: scope.right_consumed,
         }
+    }
+
+    /// A menu panel's body: its rows in a column with the moving highlight behind them.
+    pub(super) fn menu_body<R>(
+        &mut self,
+        scope: Id,
+        place: impl Into<OverlayPlace>,
+        style: Style,
+        f: impl FnOnce(&mut Ui<'a>) -> R,
+    ) -> (R, Id, u32) {
+        let gap = style.gap;
+        let rows = scope.with("menu rows");
+        self.panel_layer(place, style, FLOAT_GAP, |ui| {
+            let node = ui.open(Style::column().w_fill().gap(gap), Content::Box);
+            ui.widget(rows, node, true);
+            let active = ui.menu.as_ref().and_then(|scope| scope.state.active);
+            let rect = active.and_then(|row| content_rect(ui, rows, row));
+            indicator::show(ui, scope, active.zip(rect));
+            let result = f(ui);
+            ui.ctx.tree.close();
+            result
+        })
     }
 
     /// Runs `f` with the submenus of the panel `panel`, kept between frames, and returns what
@@ -283,6 +358,7 @@ impl<'a> Ui<'a> {
         let scope = MenuScope {
             state: before,
             hovered: None,
+            focused: None,
             left_consumed: false,
             right_consumed: false,
         };
@@ -291,7 +367,25 @@ impl<'a> Ui<'a> {
         let mut scope = std::mem::replace(&mut self.menu, outer).unwrap_or(scope);
         // A row acts once each time the pointer comes onto it.
         scope.state.acted = scope.state.acted.filter(|&row| scope.hovered == Some(row));
-        if scope.state.open != before.open {
+        // Leaving the panel, the pointer no longer travels from the open row toward its submenu.
+        let inside = match (self.ctx.input.pointer, self.ctx.full_rect_of(panel)) {
+            (Some((x, y)), Some(rect)) => rect.contains(x, y),
+            _ => false,
+        };
+        if !inside {
+            scope.state.anchor = None;
+        }
+        let pointer = self.ctx.input.pointer;
+        let moved = pointer != before.pointer;
+        // The pointer takes over when it moves onto a row; otherwise keyboard focus does.
+        let active = match moved {
+            true => scope.hovered.or(scope.focused),
+            false => scope.focused.or(scope.hovered),
+        }
+        .or(scope.state.open);
+        scope.state.active = active;
+        scope.state.pointer = pointer;
+        if scope.state.open != before.open || scope.state.active != before.active {
             self.ctx.settle = true;
         }
         if scope.state != before {
@@ -305,22 +399,64 @@ impl<'a> Ui<'a> {
     }
 
     /// Whether the pointer on the row `id` of a menu acts now, opening its submenu or closing the
-    /// open one: once each time it comes onto the row, at once while no submenu is open, and
-    /// otherwise after [`SWITCH_DELAY`].
+    /// open one: once each time it comes onto the row, and at once while no submenu is open.
+    /// While another is open, a move onto the row switches at once unless it is heading for the
+    /// open panel through the triangle from the open row, where it is deferred up to
+    /// [`TRAVEL_LIMIT`]; a pointer resting on the row takes over after [`SWITCH_DELAY`].
     fn menu_hover_acts(&mut self, id: Id) -> bool {
         let (ctx, Some(scope)) = (&mut *self.ctx, &mut self.menu) else {
             return false;
         };
         scope.hovered = Some(id);
+        let open = scope.state.open;
+        if open == Some(id)
+            && let Some(at) = ctx.input.pointer
+        {
+            // The last point on the open row, from which the pointer heads for its panel.
+            scope.state.anchor = Some(at);
+        }
         if scope.state.acted == Some(id) || ctx.input.down {
             return false;
         }
-        if scope.state.open.is_some_and(|open| open != id)
-            && let Some(at) = ctx.hot_since.map(|since| since + SWITCH_DELAY)
-            && ctx.now() < at
-        {
-            ctx.wake_at(at);
-            return false;
+        if open.is_some_and(|open| open != id) {
+            let (now, since) = (ctx.now(), ctx.hot_since);
+            let moved = ctx.pointer_step().filter(|&(dx, dy)| dx != 0.0 || dy != 0.0);
+            // The last move, when it was since the pointer came onto this row, and how long ago.
+            let last = ctx.pointer_move().filter(|&(at, _)| since.is_none_or(|since| at >= since));
+            let step = moved.or_else(|| last.map(|(_, step)| step));
+            let heading = step.is_some_and(|step| {
+                match (
+                    ctx.input.pointer,
+                    scope.state.anchor,
+                    scope.state.panel.and_then(|panel| ctx.full_rect_of(panel)),
+                ) {
+                    (Some(to), Some(anchor), Some(panel)) => {
+                        heading_to_panel(anchor, panel, (to.0 - step.0, to.1 - step.1), to)
+                    }
+                    _ => false,
+                }
+            });
+            let rest = last.map_or(Duration::ZERO, |(at, _)| now.saturating_duration_since(at));
+            if heading
+                && rest < SWITCH_DELAY
+                && let Some(since) = since
+                && now < since + TRAVEL_LIMIT
+            {
+                // Still on the way: keep it open, and check again if the pointer pauses or the
+                // limit passes.
+                ctx.wake_at(now + (SWITCH_DELAY - rest));
+                ctx.wake_at(since + TRAVEL_LIMIT);
+                return false;
+            }
+            // Not heading for the panel: a move switches at once, while a pointer resting on the
+            // row takes over after the delay.
+            if moved.is_none()
+                && let Some(at) = since.map(|since| since + SWITCH_DELAY)
+                && now < at
+            {
+                ctx.wake_at(at);
+                return false;
+            }
         }
         scope.state.acted = Some(id);
         true
@@ -335,6 +471,9 @@ impl<'a> Ui<'a> {
         // Arrows move focus between items; Space or Enter chooses, and Right opens a submenu.
         let focused = ui.ctx.focus == Some(id) && !disabled;
         if focused {
+            if let Some(scope) = &mut ui.menu {
+                scope.focused = Some(id);
+            }
             let keys = if row.submenu.is_some() {
                 KeySet::ACTIVATE.union(KeySet::of(&[Key::Right]))
             } else {
@@ -353,11 +492,11 @@ impl<'a> Ui<'a> {
             && let Some(scope) = &mut ui.menu
         {
             scope.state.open = None;
+            scope.state.panel = None;
+            scope.state.anchor = None;
         }
-        let lit = response.hovered || focused || row.submenu == Some(true);
-        let hover = ui.ctx.animate(id, 0, if lit { 1.0 } else { 0.0 });
         let color = if row.danger { t.danger } else { t.foreground };
-        let mut style = Style::item(&t, hover).dimmed(&t, disabled);
+        let mut style = Style::item(&t, 0.0).dimmed(&t, disabled);
         if row.description.is_some() {
             // Two lines need room above and below that one line gets from the row height.
             style = style.py(6);
@@ -365,7 +504,10 @@ impl<'a> Ui<'a> {
         let node = ui.open(style, Content::Box);
         if !disabled {
             ui.ctx.widgets.push((id, node));
-            ui.ctx.menu_items.push((id, node));
+            // A fading menu still has bounds but must not take the arrow keys.
+            if !ui.inert {
+                ui.ctx.menu_items.push((id, node));
+            }
         }
         ui.nested(id, |ui| {
             let icon_size = t.font_size + 2.0;
@@ -428,8 +570,9 @@ impl<'a> Ui<'a> {
         access.disabled = disabled;
         access.shortcut = row.shortcut;
         if response.clicked {
-            // Toggled items and submenu triggers leave the menu open.
-            ui.chosen |= row.toggled.is_none() && row.submenu.is_none();
+            // Toggled items and submenu triggers leave the menu open unless set otherwise.
+            let stays = row.toggled.is_some() || row.submenu.is_some();
+            ui.chosen |= !row.keep_open.unwrap_or(stays);
             if let Some(action) = row.action {
                 ui.ctx.trigger(action);
             }
@@ -542,7 +685,7 @@ impl<'a> Submenu<'_, 'a> {
         let was_open = !disabled && ui.menu.is_some_and(|scope| scope.state.open == Some(id));
         let row = ui.respond(id);
         let focused = !disabled && ui.ctx.focus == Some(id);
-        let right = focused && ui.ctx.input.keys.contains(&Key::Right);
+        let right = focused && ui.ctx.input.widget_keys().contains(&Key::Right);
         let key_open = !disabled && (right || ui.activated(focused));
         let hover_opens = !disabled && row.hovered && ui.menu_hover_acts(id);
         let panel = ui.nested(id, |ui| ui.peek_id(Kind::Overlay));
@@ -550,11 +693,12 @@ impl<'a> Submenu<'_, 'a> {
         let mut open = was_open;
         let mut closed_by_key = false;
         if was_open {
-            let left = ui.ctx.input.keys.contains(&Key::Left) && ui.ctx.is_top_closer(panel);
+            let left =
+                ui.ctx.input.widget_keys().contains(&Key::Left) && ui.ctx.is_top_closer(panel);
             let escape = ui.ctx.escape_closes(panel);
             // The widget pressed decides, not the row's rect, which may be covered.
-            let outside =
-                ui.ctx.input.pressed && !ui.ctx.pointer_inside(panel) && ui.ctx.hot != Some(id);
+            let pressed = ui.ctx.input.pressed || ui.ctx.input.secondary;
+            let outside = pressed && !ui.ctx.pointer_inside(panel) && ui.ctx.hot != Some(id);
             if left || escape || outside {
                 open = false;
                 if left || escape {
@@ -581,9 +725,16 @@ impl<'a> Submenu<'_, 'a> {
         }
         if let Some(scope) = &mut ui.menu {
             if open {
+                if scope.state.open != Some(id) {
+                    scope.state.panel = Some(panel);
+                    // Opened under the pointer, travel starts from the point on its row.
+                    scope.state.anchor = ui.ctx.input.pointer.filter(|_| row.hovered);
+                }
                 scope.state.open = Some(id);
             } else if scope.state.open == Some(id) {
                 scope.state.open = None;
+                scope.state.panel = None;
+                scope.state.anchor = None;
             }
         }
 
@@ -606,7 +757,8 @@ impl<'a> Submenu<'_, 'a> {
                 anchor: response.last_rect,
                 side: Side::Right,
                 align: Align::Start,
-            };
+            }
+            .following(response.id);
             let radius = ui.ctx.theme.radius;
             let style = ui.panel_style(4.0).gap(0).rounded(radius).min_w(MENU_MIN_WIDTH);
             let style = style.opacity(shown);
@@ -739,6 +891,29 @@ impl Element<'_, '_, MenuItem> {
     /// ```
     pub fn checked(self, checked: bool) -> Self {
         self.with(|m| m.row.toggled = Some(checked))
+    }
+
+    /// Sets whether choosing the item leaves the menu open. By default a checked item does, as
+    /// a switch, and any other closes it.
+    ///
+    /// Pass `false` for a checked item that is one choice among several, such as the current
+    /// theme.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut dark = false;
+    /// # cpui::doctest::show(move |ui| {
+    /// let theme = ui.button("Theme").response();
+    /// ui.dropdown_menu(&theme).children(|ui| {
+    ///     if ui.menu_item("Dark").checked(dark).keep_open(false).clicked() {
+    ///         dark = true;
+    ///     }
+    /// });
+    /// # });
+    /// ```
+    pub fn keep_open(self, keep_open: bool) -> Self {
+        self.with(|m| m.row.keep_open = Some(keep_open))
     }
 
     /// A destructive command: the text and icon take the danger color.

@@ -5,15 +5,17 @@ use std::ops::Range;
 
 use cpui_render::{Color, Font, Rect};
 
+use super::button::field_icon_size;
 use super::scroll::{Scrollbar, thumb_id};
 use super::{Element, IconName, IconSource, Kind, Response, Size, TextMenu, Ui, Widget};
-use crate::context::{ImeTarget, across, scroll_px};
+use crate::context::{Caret, ImeTarget, across, scroll_px};
 use crate::edit::{Cursor, Join};
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::CursorIcon;
 use crate::input::{Key, KeySet};
 use crate::style::{Sizing, Style};
+use crate::wrap::LineBox;
 
 mod editor;
 
@@ -39,6 +41,7 @@ pub struct TextInput<'v> {
     max_rows: Option<u32>,
     mono: bool,
     no_wrap: bool,
+    break_anywhere: bool,
     autofocus: bool,
     /// The editable part of a combobox, which draws the frame: described as the combobox.
     bare: bool,
@@ -48,9 +51,12 @@ pub struct TextInput<'v> {
     revealable: bool,
     read_only: bool,
     max_length: Option<usize>,
+    counter: bool,
     icon: Option<IconSource>,
     icon_end: Option<IconSource>,
     clearable: bool,
+    prefix: Range<u32>,
+    suffix: Range<u32>,
     size: Size,
     /// The narrowest the text may be, in logical pixels; see [`Element::min_text_width`].
     min_text: f32,
@@ -87,6 +93,12 @@ pub(crate) enum TextRequest {
     Select(Range<usize>),
 }
 
+/// A text drawn beside the input, which assistive technology reads as any other.
+fn read_text(ui: &mut Ui<'_>, id: Id, text: Range<u32>, size: f32, color: Color) {
+    let node = ui.text_leaf_range(text.clone(), size, color, false);
+    ui.describe(id, node, accesskit::Role::Label).value = text;
+}
+
 impl<'a> Ui<'a> {
     /// Returns the caret and selection of the text input of `input`, as it left them this pass
     /// or the last; `None` for another widget or one not built yet.
@@ -104,11 +116,11 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn text_selection(&self, input: &Response) -> Option<TextSelection> {
-        let &(cursor, caret_rect, _) = self.ctx.carets.get(&input.id)?;
+        let caret = self.ctx.carets.get(&input.id)?;
         Some(TextSelection {
-            caret: cursor.caret,
-            anchor: cursor.anchor,
-            caret_rect,
+            caret: caret.cursor.caret,
+            anchor: caret.cursor.anchor,
+            caret_rect: caret.rect,
         })
     }
 
@@ -213,6 +225,7 @@ impl<'a> Ui<'a> {
             max_rows: None,
             mono: false,
             no_wrap: false,
+            break_anywhere: false,
             autofocus: false,
             bare: false,
             unframed: false,
@@ -220,9 +233,12 @@ impl<'a> Ui<'a> {
             revealable: false,
             read_only: false,
             max_length: None,
+            counter: false,
             icon: None,
             icon_end: None,
             clearable: false,
+            prefix: 0..0,
+            suffix: 0..0,
             highlights: {
                 let at = self.ctx.input_highlights.len() as u32;
                 at..at
@@ -414,6 +430,22 @@ impl Element<'_, '_, TextInput<'_>> {
         self.with(|i| i.no_wrap = true)
     }
 
+    /// Wraps the lines of a multiline input between any two characters, not only where words
+    /// end, so that each line is filled: hashes, Base64, hex dumps. A character made of several
+    /// code points, such as an emoji, stays whole, and the value is not changed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut digest = String::new();
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.textarea(&mut digest).mono().read_only().break_anywhere();
+    /// # });
+    /// ```
+    pub fn break_anywhere(self) -> Self {
+        self.with(|i| i.break_anywhere = true)
+    }
+
     /// Takes the focus when first shown.
     ///
     /// # Examples
@@ -426,6 +458,13 @@ impl Element<'_, '_, TextInput<'_>> {
     /// ```
     pub fn autofocus(self) -> Self {
         self.with(|i| i.autofocus = true)
+    }
+
+    /// A prefix and a suffix already kept for this pass.
+    pub(super) fn affix_ranges(mut self, prefix: Range<u32>, suffix: Range<u32>) -> Self {
+        let spec = self.spec();
+        (spec.prefix, spec.suffix) = (prefix, suffix);
+        self
     }
 
     /// The placeholder, as text already in the frame's strings.
@@ -525,6 +564,62 @@ impl Element<'_, '_, TextInput<'_>> {
         self.with(|i| i.max_length = Some(length))
     }
 
+    /// Muted text inside the frame before the value, such as a currency or `https://`.
+    ///
+    /// It is not part of the value, and a click on it focuses the input. A multiline input
+    /// ignores it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let mut site = String::new();
+    /// ui.text_input(&mut site).prefix("https://");
+    /// # });
+    /// ```
+    pub fn prefix(mut self, text: impl Display) -> Self {
+        let range = self.ui.push_text(text);
+        self.spec().prefix = range;
+        self
+    }
+
+    /// Muted text inside the frame after the value, such as a unit.
+    ///
+    /// It is not part of the value, and a click on it focuses the input. A multiline input
+    /// ignores it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let mut weight = String::new();
+    /// ui.text_input(&mut weight).suffix("kg");
+    /// # });
+    /// ```
+    pub fn suffix(mut self, text: impl Display) -> Self {
+        let range = self.ui.push_text(text);
+        self.spec().suffix = range;
+        self
+    }
+
+    /// Shows how many characters the input has, followed by the
+    /// [`max_length`](Self::max_length) if there is one, such as `42/160`.
+    ///
+    /// It is at the end of a single line, inside the frame, and under a multiline input. It
+    /// turns the danger color when the app sets a text over the limit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let mut bio = String::new();
+    /// ui.textarea(&mut bio).max_length(160).counter();
+    /// # });
+    /// ```
+    pub fn counter(self) -> Self {
+        self.with(|i| i.counter = true)
+    }
+
     /// An icon before the text. A multiline input ignores it.
     ///
     /// # Examples
@@ -608,6 +703,7 @@ impl Widget for TextInput<'_> {
             max_rows,
             mono,
             no_wrap,
+            break_anywhere,
             autofocus,
             bare,
             unframed,
@@ -615,9 +711,12 @@ impl Widget for TextInput<'_> {
             revealable,
             read_only,
             max_length,
+            counter,
             icon,
             icon_end,
             clearable,
+            prefix,
+            suffix,
             size: control,
             min_text,
             highlights,
@@ -626,7 +725,7 @@ impl Widget for TextInput<'_> {
         let id = ui.next_id(Kind::Input);
         let disabled = ui.disabled;
         if autofocus && !disabled && ui.ctx.full_rect_of(id).is_none() {
-            ui.ctx.request_widget_focus(id);
+            ui.ctx.request_autofocus(id);
         }
         let mut response = ui.respond(id);
         let theme = ui.ctx.theme;
@@ -636,27 +735,35 @@ impl Widget for TextInput<'_> {
         } else {
             Font::ui(size)
         };
-        let metrics = ui.renderer.font_system().metrics(face);
-        let line = (metrics.ascent + metrics.descent).ceil();
+        let fonts = ui.renderer.font_system();
+        let metrics = fonts.metrics(face);
+        let line_box = LineBox::new(&metrics, size, None);
+        let line = line_box.line;
         let pad = (
             control.padding(&theme) * 10.0 / 14.0,
             ((control.height(&theme) - line) / 2.0).max(2.0),
         );
         let pad = if unframed { (0.0, 0.0) } else { pad };
         let multiline = rows.is_some();
+        let rows = rows.unwrap_or(1) as usize;
         // A height set by the app replaces the growing; a single line has none to set.
         let tall = tall.filter(|_| multiline);
-        let max_rows = max_rows.filter(|_| tall.is_none());
+        let max_rows =
+            max_rows.filter(|_| multiline && tall.is_none()).map(|n| rows.max(n as usize));
         // Icons or a clear button move the border to the outer row and drop the side padding.
         let revealable = password && revealable;
-        let grouped =
-            !multiline && (icon.is_some() || icon_end.is_some() || clearable || revealable);
+        let affixed = !prefix.is_empty() || !suffix.is_empty();
+        let grouped = !multiline
+            && (icon.is_some()
+                || icon_end.is_some()
+                || affixed
+                || counter
+                || clearable
+                || revealable);
         let inset = if grouped { 0.0 } else { pad.0 };
         let (group, clear) = (id.with("group"), id.with("clear"));
-        let clear_response = ui.respond(clear);
-        let cleared = clearable && !read_only && clear_response.clicked;
+        let cleared = clearable && !read_only && ui.respond(clear).clicked;
         let focus_group = grouped && (cleared || ui.respond(group).clicked);
-        let clear_hover = grouped && clear_response.hovered;
         // Shown as typed while its button is on; hidden again when the input goes away.
         let reveal = id.with("reveal");
         let frame = ui.ctx.frames;
@@ -670,8 +777,9 @@ impl Widget for TextInput<'_> {
         }
         let focus_group = focus_group || reveal_response.is_some_and(|r| r.clicked);
         let reveal_hover = reveal_response.is_some_and(|r| r.hovered);
-        let last = response.last_rect;
-        let view = (last.w - 2.0 * inset, last.h - 2.0 * pad.1);
+        let transform = ui.ctx.widget_transform(id);
+        let last = ui.ctx.local_rect_of(id).unwrap_or(response.last_rect);
+        let mut view = (last.w - 2.0 * inset, last.h - 2.0 * pad.1);
         // Without a width, a multiline input cannot wrap, nor a focused one show its caret;
         // rebuild after layout.
         if (multiline || autofocus) && last.w <= 0.0 {
@@ -693,7 +801,10 @@ impl Widget for TextInput<'_> {
 
         // The text and its caret, as the pointer, touch and keys change them this frame.
         let ctx = &mut *ui.ctx;
-        let kept = ctx.carets.get(&id).map(|&(cursor, _, _)| cursor);
+        let (kept, stored_goal) = ctx
+            .carets
+            .get(&id)
+            .map_or((None, None), |caret| (Some(caret.cursor), caret.goal));
         let (wrapped, lines) = match multiline {
             true => ctx.wraps.remove(&id).map(|(w, l, _)| (w, l)).unwrap_or_default(),
             false => (Default::default(), std::mem::take(&mut ctx.scratch_lines)),
@@ -702,6 +813,8 @@ impl Widget for TextInput<'_> {
             Some(cursor) => cursor.clamp(value),
             None => Cursor::at(value.len()),
         };
+        // A vertical run keeps its column only while the caret stays where that run left it.
+        let goal = stored_goal.filter(|(at, _)| *at == cursor).map(|(_, x)| x);
         let before = cursor;
         // The text shown while an input method composes.
         let mut composed = std::mem::take(&mut ctx.composed);
@@ -709,17 +822,17 @@ impl Widget for TextInput<'_> {
             id,
             value,
             cursor,
+            goal,
             lines,
             wrapped,
             layout: Layout {
-                renderer: ui.renderer,
-                size,
-                advance: match multiline {
-                    true => crate::wrap::line_advance(line, size),
-                    false => line,
-                },
+                fonts,
+                face,
+                line_box,
+                // Where a right-to-left line is placed within the text area.
+                area_width: view.0,
                 password: password && !revealed,
-                mono,
+                anywhere: break_anywhere,
             },
             // Before the width is known, only paragraphs break: a pixel would put every
             // character on a line of its own.
@@ -754,32 +867,32 @@ impl Widget for TextInput<'_> {
                     editor.replace(ctx, range, &text, Join::Never);
                     response.changed = true;
                 }
-                TextRequest::Select(range) => editor.cursor = within(range).clamp(editor.value),
+                TextRequest::Select(range) => {
+                    editor.cursor = within(range).clamp(editor.value);
+                    editor.goal = None;
+                }
             }
         }
         if focus_group && !disabled {
             (ctx.focus, ctx.focus_claimed) = (Some(id), true);
         }
         editor.relayout();
-        let to_text =
-            |(x, y): (f32, f32)| (x - last.x - inset + scroll.0, y - last.y - pad.1 + scroll.1);
-        if let Some(at) = ctx.input.pointer.map(to_text).filter(|_| !disabled) {
-            editor.pointer(ctx, id, at);
-        }
-        if let Some(at) = ctx.input.pointer.map(to_text).filter(|_| response.secondary_clicked) {
-            editor.secondary(ctx, id, at);
-        }
+        let in_view = |p| {
+            let (x, y) = transform.inverse_point(p);
+            (x - last.x - inset, y - last.y - pad.1)
+        };
         if !disabled {
             ctx.editables.push(id);
-        }
-        if ctx.touch.long_press == Some(id)
-            && let Some(at) = ctx.input.pointer.map(to_text)
-        {
-            editor.long_press(ctx, id, at);
+            if let Some(at) = ctx.input.pointer {
+                editor.pointer(ctx, &mut response, in_view(at), scroll, view);
+            }
         }
         let focused = ctx.focus == Some(id) && !disabled;
-        if focused && ctx.touch.owner == Some(id) {
-            editor.touch(ctx, to_text);
+        if focused
+            && ctx.touch.owner == Some(id)
+            && let Some((end, at)) = ctx.touch.drag
+        {
+            editor.touch(end, in_view(at), scroll, view);
         }
         if let Some((_, command)) = ctx.edit_command.take_if(|(target, _)| *target == id) {
             editor.command(ctx, command, &mut response);
@@ -793,9 +906,15 @@ impl Widget for TextInput<'_> {
             // typing over all of them would lose them.
             if !multiline {
                 editor.cursor = Cursor::all(editor.value);
+                editor.goal = None;
             }
         }
         if focused {
+            // No key runs while the OS IME has an active composition: the IME consumes them, and
+            // the committed text, caret and selection stay where they are.
+            if !ctx.input.preedit.is_empty() {
+                ctx.input.widget_keys_mut().clear();
+            }
             editor.keys(ctx, &mut response);
         }
         if ctx.secondary == Some(id) || ctx.text_menu.is_some_and(|m| m.target == id) {
@@ -805,12 +924,13 @@ impl Widget for TextInput<'_> {
 
         let cursor = editor.cursor;
         let filled = !editor.value.is_empty();
+        let count = counter.then(|| editor.value.chars().count());
         // Assistive technology reads what is committed, not the composition.
         let mut committed = None;
         let composition = (focused && !read_only && !ctx.input.preedit.is_empty()).then(|| {
             let from = ctx.strings.len() as u32;
             match editor.layout.password {
-                true => ctx.strings.push_str(&masked(editor.value)),
+                true => masked(editor.value, |dots| ctx.strings.push_str(dots)),
                 false => ctx.strings.push_str(editor.value),
             }
             committed = Some(from..ctx.strings.len() as u32);
@@ -818,22 +938,42 @@ impl Widget for TextInput<'_> {
             let input = (ctx.input.preedit.as_str(), ctx.input.preedit_cursor);
             editor.compose(&mut composed, input, &mut ctx.input_highlights[marked])
         });
-        let caret_point = editor.caret_point();
-        // A growing input is as tall as its text, up to its limit, and does not scroll until then.
-        let advance = editor.layout.advance;
-        let (rows, view, fits) = match (rows, max_rows) {
-            (Some(least), Some(most)) => {
-                let lines = editor.lines.len() as u32;
-                let shown = lines.clamp(least, most.max(least));
-                let height = line + advance * (shown - 1) as f32;
-                (shown, (view.0, height), lines <= shown)
+        // The caret blinks while focus stays, and shows at once when it moves, the input is
+        // pressed, its text changes or a composition starts or ends.
+        let blinking = focused && ctx.window_focused;
+        // A composition shows the caret throughout: the input method sends the frames.
+        let composing = composition.is_some();
+        let was_composing = !ctx.followed.preedit.is_empty();
+        if blinking {
+            // A preedit that came or went shows the caret at once, on its first and last frames.
+            let composed = composing != was_composing;
+            let again = composed
+                || response.pressed
+                || response.changed
+                || kept.is_some_and(|kept| kept != cursor);
+            match again {
+                true => ctx.restart_caret(id),
+                false => ctx.blink_caret(id),
             }
-            _ => (rows.unwrap_or(1), view, false),
-        };
+            if !composing && let Some(at) = ctx.caret_next() {
+                ctx.wake_at(at);
+            }
+        } else {
+            ctx.end_caret(id);
+        }
+        let caret_shown = blinking && (composing || ctx.caret_shown());
+        let caret_point = editor.caret_point();
+        let extent = editor.extent();
+        let visible_rows = max_rows.map_or(rows, |max| editor.lines.len().clamp(rows, max));
+        let height = line_box.height(visible_rows);
+        // Follow the caret using the height the growing input will have after layout.
+        if max_rows.is_some() {
+            view.1 = height;
+        }
         // The caret comes into view when it moves, its keys are pressed, the text or a composition
         // changes, or the focus arrives by other than a press; otherwise the wheel and the
         // scrollbar can take the text elsewhere.
-        let steered = focused && ctx.input.keys.iter().any(|&key| moves_caret(key));
+        let steered = focused && ctx.input.widget_keys().iter().any(|&key| moves_caret(key));
         let shown = composition.as_ref().map_or(("", 0), |composition| {
             (ctx.input.preedit.as_str(), composition.converting.end)
         });
@@ -842,34 +982,38 @@ impl Widget for TextInput<'_> {
         let followed = focused && last.w > 0.0 && ctx.followed.update(id, shown, pressed);
         let moved = response.changed || steered || followed || kept.is_some() && cursor != before;
         if moved {
-            scroll = editor.scroll_to(caret_point, scroll, view, line);
-        }
-        if fits {
-            scroll.1 = 0.0;
-        }
-        if moved || fits {
+            scroll = editor.scroll_to(caret_point, scroll, view, extent);
             let offset = if multiline { scroll.1 } else { scroll.0 };
             ctx.scroll.entry(id).or_default().offset = offset;
+            if let Some(x) = sideways {
+                ctx.scroll.entry(x).or_default().offset = scroll.0;
+            }
         }
-        if let Some(x) = sideways.filter(|_| moved) {
-            ctx.scroll.entry(x).or_default().offset = scroll.0;
-        }
-        let caret_rect = Rect::new(
+        let local_caret_rect = Rect::new(
             last.x + inset - scroll.0 + caret_point.0,
             last.y + pad.1 - scroll.1 + caret_point.1,
             CARET,
             line,
         );
-        ctx.carets.insert(id, (cursor, caret_rect, ctx.frames));
+        let goal = editor.goal.filter(|_| focused && ctx.focus == Some(id)).map(|x| (cursor, x));
+        ctx.carets.insert(
+            id,
+            Caret {
+                cursor,
+                rect: transform.rect(local_caret_rect),
+                goal,
+                seen: ctx.frames,
+            },
+        );
         // Growing, it may take the caret out of view in the area around it, which follows.
-        let keyed = !ctx.input.keys.is_empty() && cursor != before;
+        let keyed = !ctx.input.widget_keys().is_empty() && cursor != before;
         let composed_on = followed && composition.is_some();
-        if multiline && max_rows.is_some() && (response.changed || keyed || composed_on) {
-            ctx.reveal_caret = Some((id, caret_rect));
+        if max_rows.is_some() && (response.changed || keyed || composed_on) {
+            ctx.reveal_caret = Some((id, local_caret_rect));
         }
         // Report the selection's ends for touch handles, omitting an end scrolled out of view. A
         // long press on no text leaves only a caret, until typing or a key press.
-        let typed = !ctx.input.text.is_empty() || !ctx.input.keys.is_empty();
+        let typed = !ctx.input.widget_text().is_empty() || !ctx.input.widget_keys().is_empty();
         let collapsed = !cursor.has_selection();
         let keep =
             !collapsed || (!typed && (ctx.touch.long_press == Some(id) || ctx.touch.collapsed));
@@ -879,7 +1023,7 @@ impl Widget for TextInput<'_> {
             let ends = [range.start, range.end].map(|pos| {
                 // The caret's handle stays with the caret, on the side it is drawn against.
                 let (x, y) = match pos == cursor.caret {
-                    true => editor.caret_point(),
+                    true => caret_point,
                     false => editor.point(pos),
                 };
                 let (x, y) = (origin.0 + x, origin.1 + y);
@@ -887,7 +1031,11 @@ impl Widget for TextInput<'_> {
                     && x <= last.right() + 1.0
                     && y >= last.y - 1.0
                     && y + line <= last.bottom() + 1.0;
-                inside.then_some((x, y, y + line))
+                inside.then_some((
+                    transform.x + x * transform.scale,
+                    transform.y + y * transform.scale,
+                    transform.y + (y + line) * transform.scale,
+                ))
             });
             ctx.touch.write(ctx.theme, true, ends, collapsed);
         }
@@ -902,12 +1050,21 @@ impl Widget for TextInput<'_> {
         let hover = ui.ctx.animate(id, 0, f32::from(response.hovered || over_bar));
         let ring = ui.ctx.animate(id, 1, if focused { 1.0 } else { 0.0 });
         let invalid = ui.invalid;
-        let height = line + advance * (rows - 1) as f32;
         // With the caret after the text.
         let min_width = match min_text > 0.0 {
             true => min_text + 2.0 * pad.0 + 2.0,
             false => 0.0,
         };
+        // A prefix and a suffix take their room beside the text, not out of it.
+        let gap = theme.spacing * 0.75;
+        let mut min_width = min_width;
+        if grouped && min_width > 0.0 {
+            for affix in [&prefix, &suffix] {
+                if !affix.is_empty() {
+                    min_width += ui.measure(affix.clone(), size) + gap;
+                }
+            }
+        }
         let framed = |base: Style| {
             let base = base.w(width).min_w(min_width).px(pad.0);
             let base = base.h(tall.unwrap_or(Sizing::Fixed(height + 2.0 * pad.1)));
@@ -930,32 +1087,38 @@ impl Widget for TextInput<'_> {
         };
         // Drawn by whole physical pixels, as scroll areas are: by fractions, characters of different
         // widths round apart from each other and their spacing shifts as the text scrolls.
-        let scale = ui.ctx.scale;
+        let scale = ui.effective_scale();
         let px = (scroll_px(scroll.0, scale), scroll_px(scroll.1, scale));
         let scroll = (px.0 as f32 / scale, px.1 as f32 / scale);
-        // Before the lines go back to the context with the element.
-        let extent = editor.extent();
-        // Candidates open where the composition starts, not along with its caret.
-        let start = composition.as_ref().map(|c| editor.point(c.range.start));
-        let shown = (focused, composition.as_ref());
+        let shown = (focused, caret_shown, composition.as_ref());
         let (element, text, placeholder_shown, caret) =
             editor.element(ui, (placeholder, highlights), shown, caret_point, scroll);
-        let caret = start.map_or(caret, |(x, y)| {
-            let (x, y) = ((x - scroll.0).max(0.0), (y - scroll.1).max(0.0));
-            Rect::new(x, y, caret.w, caret.h)
-        });
         ui.ctx.composed = composed;
         let muted = theme.muted_foreground;
-        let glyph = size + 2.0;
+        let glyph = field_icon_size(size);
         if grouped {
-            let outer = ui.open(framed(Style::row().gap(theme.spacing * 0.75)), Content::Box);
+            let outer = ui.open(framed(Style::row().gap(gap)), Content::Box);
             if !disabled {
                 ui.ctx.widgets.push((group, outer));
             }
             if let Some(icon) = icon {
                 ui.icon_slot(&icon, glyph, muted);
             }
+            if !prefix.is_empty() {
+                read_text(ui, id.with("prefix"), prefix, size, muted);
+            }
         }
+        // Under a multiline input the count has a line of its own, so it covers no text.
+        let below = multiline && counter;
+        let style = if below {
+            let wrap = Style::column().w(width).gap(gap / 2.0);
+            let wrap = tall.map_or(wrap, |tall| wrap.h(tall));
+            ui.open(wrap, Content::Box);
+            let style = style.w(Sizing::FILL);
+            tall.map_or(style, |_| style.h(Sizing::FILL))
+        } else {
+            style
+        };
         let node = ui.open(style, element);
         let n = &mut ui.ctx.tree.nodes[node as usize];
         n.extent = extent;
@@ -973,6 +1136,22 @@ impl Widget for TextInput<'_> {
             ui.scrollbar(x, x_state, corner, Scrollbar::Hover);
         }
         ui.ctx.tree.close();
+        let count = count.map(|count| {
+            let over = max_length.is_some_and(|limit| count > limit);
+            let color = if over { theme.danger } else { muted };
+            let text = match max_length {
+                Some(limit) => ui.push_text(format_args!("{count}/{limit}")),
+                None => ui.push_text(count),
+            };
+            (text, color)
+        });
+        if below && let Some((text, color)) = count.clone() {
+            let row = Style::row().w_fill().justify_end().dimmed(&theme, disabled);
+            ui.open(row, Content::Box);
+            read_text(ui, id.with("count"), text, theme.font_size_sm, color);
+            ui.ctx.tree.close();
+            ui.ctx.tree.close();
+        }
         // Only an editable input asks for the IME and soft keyboard; read-only text is still
         // selected and copied through keys and touch.
         if focused && !read_only {
@@ -981,18 +1160,14 @@ impl Widget for TextInput<'_> {
         // Sets the first baseline so the text aligns with labels in a row.
         ui.ctx.tree.set_baseline(node, crate::paint::baseline_in(&metrics, line));
         if grouped {
+            if !suffix.is_empty() {
+                read_text(ui, id.with("suffix"), suffix, size, muted);
+            }
+            if let Some((text, color)) = count {
+                read_text(ui, id.with("count"), text, theme.font_size_sm, color);
+            }
             if clearable && !read_only && filled {
-                let color = if clear_hover { theme.foreground } else { muted };
-                let button = ui.icon_leaf(IconName::Close, glyph, color);
-                if !disabled {
-                    ui.ctx.widgets.push((clear, button));
-                    if clear_hover {
-                        ui.ctx.cursor = CursorIcon::Pointer;
-                    }
-                }
-                let label = ui.push_text(ui.ctx.locale().clear);
-                let access = ui.describe(clear, button, accesskit::Role::Button);
-                (access.label, access.disabled) = (label, disabled);
+                ui.clear_button(clear, glyph, 0..0);
             }
             if revealable {
                 let color = if reveal_hover {

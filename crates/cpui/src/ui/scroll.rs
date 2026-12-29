@@ -2,12 +2,25 @@
 
 use std::time::Duration;
 
+use cpui_render::Rect;
+
 use super::{Kind, Response, Ui};
 use crate::context::{Context, ScrollState, across, scroll_px};
 use crate::element::Content;
 use crate::id::Id;
 use crate::layout::{NONE, Pin};
 use crate::style::{Align, Direction, Length, Sizing, Style};
+
+/// Reads the viewport from the same scroll scope that declares the panel's children.
+pub(super) fn with_body_viewport<'a, R>(
+    owner: Id,
+    f: impl FnOnce(&mut Ui<'a>, Option<Rect>) -> R,
+) -> impl FnOnce(&mut Ui<'a>) -> R {
+    move |ui| {
+        let viewport = ui.read_scroll_viewport(ui.parent, owner);
+        f(ui, viewport)
+    }
+}
 
 /// Logical pixels, as are those below: the bar's width, and its width under the pointer.
 const BAR: f32 = 6.0;
@@ -110,6 +123,8 @@ pub(crate) struct ScrollSetup {
     pub(crate) gutter: bool,
     /// The edge, or the center, of a child that the area's own comes to rest on.
     pub(crate) snap: Option<Align>,
+    /// Whether code that scrolls the area to a row makes it glide there.
+    pub(crate) smooth: bool,
 }
 
 impl ScrollSetup {
@@ -296,6 +311,42 @@ impl<'a> Ui<'a> {
         self.metrics_of(area.id)
     }
 
+    /// Returns the scroll area's clipped viewport in window logical pixels, as of the latest layout.
+    /// Includes padding inside the clip, but does not account for overlapping widgets. Pass the
+    /// response of a scroll container, list, table, or scrollable text input. Returns `None` before
+    /// the first layout or for a response that does not identify a scroll area.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let (_, area) = ui.scroll().h(120).children_with_response(|ui| {
+    ///     for n in 0..20 {
+    ///         ui.text(format_args!("Row {n}"));
+    ///     }
+    /// });
+    /// let _viewport = ui.scroll_viewport(&area);
+    /// # });
+    /// ```
+    pub fn scroll_viewport(&mut self, area: &Response) -> Option<Rect> {
+        self.read_scroll_viewport(area.id, area.id)
+    }
+
+    fn read_scroll_viewport(&mut self, id: Id, owner: Id) -> Option<Rect> {
+        if self.inert {
+            return None;
+        }
+        let state = match self.ctx.scroll.get_mut(&id) {
+            Some(state) => state,
+            None if self.ctx.scrollers.iter().any(|&(area, _, _)| area == id) => {
+                self.ctx.scroll.entry(id).or_default()
+            }
+            None => return None,
+        };
+        state.viewport_query = Some(owner);
+        state.viewport_for(id, owner)
+    }
+
     /// Returns what [`Self::scroll_metrics`] does across, for a scroll area that scrolls
     /// [both ways](crate::Container::both_axes); `None` for another area.
     ///
@@ -401,7 +452,8 @@ impl<'a> Ui<'a> {
         f: impl FnOnce(&mut Ui<'a>) -> R,
     ) -> R {
         let id = self.next_id(Kind::Scroll);
-        let horizontal = !both_axes && style.direction == Direction::Row;
+        // A row that wraps runs out of room downward.
+        let horizontal = !both_axes && style.direction == Direction::Row && !style.wrap;
         let x_id = across(id);
         let corner = both_axes && self.has_corner(id);
         let state = self.scroll_state(id, corner);
@@ -414,14 +466,18 @@ impl<'a> Ui<'a> {
             },
             Content::Box,
         );
-        let px = |state: &ScrollState| scroll_px(state.offset, self.ctx.scale);
+        // Within what the content allows: input and momentum can push the offset past an edge,
+        // and the layout clamps it back; drawing it as clamped keeps the content from moving
+        // past the edge for the pass that runs before that clamp.
+        let scale = self.effective_scale();
+        let px = |state: &ScrollState| scroll_px(state.metrics().offset, scale);
         let scroll = match (x_state, horizontal) {
             (Some(x_state), _) => (px(&x_state), px(&state)),
             (None, true) => (px(&state), 0),
             (None, false) => (0, px(&state)),
         };
         let n = &mut self.ctx.tree.nodes[node as usize];
-        (n.scroll, n.both_axes) = (scroll, both_axes);
+        (n.scroll, n.both_axes, n.scrolls) = (scroll, both_axes, true);
         self.ctx.scrollers.push((id, node, horizontal));
         if both_axes {
             self.ctx.scrollers.push((x_id, node, true));
@@ -464,17 +520,18 @@ impl<'a> Ui<'a> {
 
     /// Last frame's state of scroll area `id`, first applying a scrollbar drag.
     pub(super) fn scroll_state(&mut self, id: Id, corner: bool) -> ScrollState {
-        let thumb = id.with("thumb");
+        let thumb = thumb_id(id);
         let ctx = &mut *self.ctx;
         let now = ctx.now();
         let Some(state) = ctx.scroll.get_mut(&id) else {
             return ScrollState::default();
         };
-        let (Some((start, len, track)), Some((x, y))) =
+        let (Some((start, len, track)), Some(pointer)) =
             (thumb_of(state, corner), ctx.input.pointer)
         else {
             return *state;
         };
+        let (x, y) = state.transform.inverse_point(pointer);
         let at = if state.horizontal {
             x - state.frame.x - BAR_INSET
         } else {
@@ -572,11 +629,13 @@ impl Context {
     /// is, at its widest.
     pub(crate) fn on_scrollbar_edge(&self, id: Id) -> bool {
         let area = self.scroll.get(&id).filter(|state| state.overflows());
-        area.zip(self.input.pointer)
-            .is_some_and(|(state, (x, y))| match state.horizontal {
+        area.zip(self.input.pointer).is_some_and(|(state, pointer)| {
+            let (x, y) = state.transform.inverse_point(pointer);
+            match state.horizontal {
                 true => y >= state.frame.bottom() - GUTTER && x >= state.frame.x,
                 // Not over a header above the area.
                 false => x >= state.frame.right() - GUTTER && y >= state.frame.y,
-            })
+            }
+        })
     }
 }

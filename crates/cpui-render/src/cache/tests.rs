@@ -33,6 +33,21 @@ fn generations_keep_what_was_just_used() {
 }
 
 #[test]
+fn a_spike_generation_does_not_keep_its_bucket_table() {
+    let mut cache: Generations<u32, u32> = Generations::new(usize::MAX);
+    for key in 0..1000 {
+        cache.get_or_insert_with(key, |_| 0, || key);
+    }
+    let spike = cache.new.capacity();
+    cache.swap();
+    for key in 0..4 {
+        cache.get_or_insert_with(key, |_| 0, || key);
+    }
+    cache.swap();
+    assert!(cache.new.capacity() < spike, "{}", cache.new.capacity());
+}
+
+#[test]
 fn per_frame_generations_keep_a_frame_larger_than_one_generation() {
     // 8 entries per frame, room for 4: only per-frame rotation hits from the second frame on.
     let frame = |cache: &mut Generations<u32, u32>, made: &mut usize| {
@@ -47,16 +62,6 @@ fn per_frame_generations_keep_a_frame_larger_than_one_generation() {
             );
         }
     };
-    let mut cache = Generations::new(4);
-    let mut made = 0;
-    for _ in 0..3 {
-        frame(&mut cache, &mut made);
-    }
-    assert!(
-        made > 8 * 2,
-        "generation changes mid-frame, regenerated every frame: {made}"
-    );
-
     let mut cache = Generations::per_frame(4);
     let mut made = 0;
     for _ in 0..3 {

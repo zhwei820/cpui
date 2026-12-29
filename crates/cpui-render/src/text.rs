@@ -1,8 +1,10 @@
 //! Text: font loading, font lookup by name, the glyph cache, shaping and glyph outlines.
 
 pub(crate) mod antialias;
+pub(crate) mod bidi;
 pub(crate) mod color;
 pub(crate) mod emoji;
+pub(crate) mod feature;
 pub(crate) mod font;
 pub(crate) mod font_list;
 pub(crate) mod font_path;
@@ -36,6 +38,11 @@ pub(crate) mod fontconfig {
 
     #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub(crate) fn files() -> Option<Vec<std::path::PathBuf>> {
+        None
+    }
+
+    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
+    pub(crate) fn files_named(_target: &str) -> Option<Vec<std::path::PathBuf>> {
         None
     }
 
@@ -93,12 +100,54 @@ pub struct Metrics {
     /// The depth below the baseline, in logical pixels (positive).
     pub descent: f32,
     /// The advance of the character `0` in logical pixels: the cell width of a monospaced font,
-    /// and the width of a digit in most others.
+    /// and the width of a digit in most others. At a fractional scale it is not a whole number of
+    /// physical pixels, so the columns of a grid are not all the same distance apart; see
+    /// [`Metrics::on_pixel_grid`].
     pub cell: f32,
     /// The height of the lowercase `x` in logical pixels.
     pub x_height: f32,
     /// The height of capital letters in logical pixels.
     pub cap_height: f32,
+}
+
+impl Metrics {
+    /// Returns the metrics with [`cell`](Metrics::cell) rounded to a whole number of physical
+    /// pixels at `scale`, at least one.
+    ///
+    /// A grid of characters, as in a code editor or a terminal, puts column `n` at
+    /// `origin + n * cell`. With a cell of a fractional number of pixels, neighboring columns are
+    /// 13 and 14 pixels apart in turn, so dots are spaced unevenly and joined lines and blocks
+    /// show seams. A cell of whole pixels puts every column the same distance apart, as terminals
+    /// do; a line is then at most half a pixel per column longer or shorter than the font's
+    /// advances give.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui_render::{Color, Font};
+    /// # cpui_render::doctest::frame(|frame| {
+    /// let scale = 1.5;
+    /// let font = Font::mono(14.0);
+    /// let cell = frame.metrics(font).on_pixel_grid(scale).cell;
+    /// // Whole physical pixels: 8.4 logical pixels would be 12.6.
+    /// assert!((cell * scale - (cell * scale).round()).abs() < 1e-3);
+    /// let clip = frame.bounds();
+    /// for column in 0..8 {
+    ///     let x = 10.0 + column as f32 * cell;
+    ///     frame.cell_char(font, (x, 30.0), cell, 1, '-', Color::hex(0x18181b), clip);
+    /// }
+    /// # });
+    /// ```
+    #[must_use]
+    pub fn on_pixel_grid(self, scale: f32) -> Metrics {
+        if scale.is_nan() || scale <= 0.0 {
+            return self;
+        }
+        Metrics {
+            cell: (self.cell * scale).round().max(1.0) / scale,
+            ..self
+        }
+    }
 }
 
 /// Shear angle of synthesized italics, in degrees.
@@ -153,6 +202,9 @@ pub struct Font {
     pub italic: bool,
     /// Digits of one width, as the font's tabular figures (OpenType `tnum`).
     pub tabular_nums: bool,
+    /// Extra space between adjacent text units, in logical pixels. Defaults to zero.
+    /// See [`Font::letter_spacing`] for how the spacing is applied.
+    pub letter_spacing: f32,
 }
 
 impl Font {
@@ -173,6 +225,7 @@ impl Font {
             weight: FontWeight::NORMAL,
             italic: false,
             tabular_nums: false,
+            letter_spacing: 0.0,
         }
     }
 
@@ -266,28 +319,65 @@ impl Font {
         self
     }
 
+    /// Sets extra spacing between shaped text units, in logical pixels.
+    ///
+    /// A positive value opens up the text; a negative one tightens it, by at most half the
+    /// narrower unit's advance at each gap. Spacing does not split clusters or connected
+    /// letters, or extend either end of a line. Non-finite values are treated as zero.
+    /// Fixed-width cells ignore this setting.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui_render::Font;
+    ///
+    /// let title = Font::ui(24.0).letter_spacing(-0.5);
+    /// assert_eq!(title.letter_spacing, -0.5);
+    /// ```
+    #[must_use]
+    pub fn letter_spacing(mut self, spacing: f32) -> Font {
+        self.letter_spacing = finite_spacing(spacing);
+        self
+    }
+
     /// Returns the kind, style and size.
     pub(crate) fn parts(self) -> (FontKind, FontStyle, f32) {
         let style = FontStyle {
             step: self.weight.step(),
             italic: self.italic,
             tabular: self.tabular_nums,
+            spacing: finite_spacing(self.letter_spacing).to_bits(),
         };
         (self.kind, style, self.size)
+    }
+}
+
+fn finite_spacing(spacing: f32) -> f32 {
+    if spacing.is_finite() && spacing != 0.0 {
+        spacing
+    } else {
+        0.0
     }
 }
 
 /// Weight, italic and figures.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) struct FontStyle {
-    /// Hundreds of weight units from regular, from -3 to 5.
+    /// Tens of weight units from regular, from -30 to 50.
     pub(crate) step: i8,
     pub(crate) italic: bool,
     /// Tabular figures.
     pub(crate) tabular: bool,
+    /// Tracking in logical pixels, as bits for the line cache. Does not key glyph bitmaps.
+    pub(crate) spacing: u32,
 }
 
 /// How heavy the strokes of text are, from 100 to 900.
+///
+/// A weight is drawn to the nearest 10. A font with a weight axis takes it as it is; one without
+/// takes the face of its family nearest it without going past it, and widens the rest; lighter
+/// than regular with no such face, the one for the nearest hundred. Only so many weights are
+/// open at once: past that, further ones are drawn at the nearest hundred.
 ///
 /// # Examples
 ///
@@ -321,7 +411,7 @@ impl FontWeight {
     /// 900.
     pub const BLACK: FontWeight = FontWeight(900);
 
-    /// Returns the distance from regular in hundreds, from -3 to 5.
+    /// Returns the distance from regular in tens, from -30 to 50.
     pub(crate) const fn step(self) -> i8 {
         let weight = if self.0 < 100 {
             100
@@ -330,7 +420,7 @@ impl FontWeight {
         } else {
             self.0
         };
-        ((weight + 50) / 100) as i8 - 4
+        ((weight + 5) / 10) as i8 - 40
     }
 }
 

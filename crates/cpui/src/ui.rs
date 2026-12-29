@@ -15,11 +15,15 @@ mod collapsible;
 mod color_picker;
 mod combobox;
 mod container;
+mod copy_button;
+mod description_list;
 pub(crate) mod drag;
 mod feedback;
+mod floating_panel;
 mod form;
 mod icon;
 mod image;
+mod indicator;
 pub(crate) mod list;
 mod menu;
 mod menu_bar;
@@ -29,6 +33,7 @@ mod painter;
 mod popup;
 mod popup_button;
 mod radio;
+mod rating;
 mod reorderable;
 mod resizable;
 mod rich_text;
@@ -37,6 +42,8 @@ mod segmented;
 mod select;
 mod sidebar;
 mod slider;
+mod statistic;
+mod steps;
 mod switch;
 mod table;
 mod tabs;
@@ -44,12 +51,14 @@ mod text;
 pub(crate) mod text_input;
 mod text_menu;
 mod time_input;
+mod timeline;
 pub(crate) mod toast;
 mod toggle;
 mod toggle_group;
 mod touch_select;
 pub(crate) mod tree;
 mod widget;
+pub(crate) mod window_buttons;
 
 pub use accordion::{Accordion, AccordionItem, AccordionUi};
 pub use avatar::{Avatar, AvatarGroup};
@@ -62,8 +71,11 @@ pub use collapsible::Collapsible;
 pub use color_picker::ColorPicker;
 pub use combobox::Combobox;
 pub use container::Container;
+pub use copy_button::CopyButton;
+pub use description_list::{DescriptionItem, DescriptionList, DescriptionListUi};
 pub use drag::DropTarget;
 pub use feedback::{Alert, Badge, Empty, Kbd, Spinner, Tone};
+pub use floating_panel::FloatingPanel;
 pub use form::{Field, Form};
 pub(crate) use icon::Shapes;
 pub use icon::{Icon, IconCategory, IconName, IconSource};
@@ -78,9 +90,11 @@ pub use number::{Num, NumberInput};
 pub use pagination::Pagination;
 pub use painter::Painter;
 pub use popup::{
-    AlertDialog, ContextMenu, Dialog, Drawer, DropdownMenu, HoverCard, Popover, Sheet, Tooltip,
+    AlertDialog, ContextMenu, Dialog, Drawer, DropdownMenu, HoverCard, Popconfirm, Popover, Reveal,
+    Sheet, Tooltip,
 };
 pub use radio::{Radio, RadioGroup, RadioGroupUi, RadioItem};
+pub use rating::Rating;
 pub use reorderable::Reorderable;
 pub use resizable::{Resizable, ResizableSecond};
 pub use rich_text::{RichText, RichTextUi, TextRun};
@@ -89,7 +103,9 @@ pub use scroll::{ScrollMetrics, Scrollbar};
 pub use segmented::{Segmented, SegmentedItem, SegmentedUi};
 pub use select::Select;
 pub use sidebar::SidebarItem;
-pub use slider::{Progress, RangeSlider, Slider};
+pub use slider::{Progress, ProgressRing, RangeSlider, Slider};
+pub use statistic::Statistic;
+pub use steps::{StepItem, Steps, StepsUi};
 pub use switch::Switch;
 pub use table::{Sort, SortDirection, Table, TableColumn, TableResponse, TableRow};
 pub use tabs::Tabs;
@@ -97,6 +113,7 @@ pub use text::Text;
 pub use text_input::{TextInput, TextSelection};
 pub(crate) use text_menu::TextMenu;
 pub use time_input::TimeInput;
+pub use timeline::{Timeline, TimelineItem, TimelineUi};
 pub use toast::{Toast, ToastPosition};
 pub use toggle::Toggle;
 pub use toggle_group::{ToggleGroup, ToggleGroupUi, ToggleItem};
@@ -115,16 +132,33 @@ use accesskit::Role;
 use crate::access::Access;
 use crate::app::{Appearance, TextScale, Waker};
 use crate::clipboard::ClipboardImage;
-use crate::context::{Context, ThemeScope};
+use crate::context::{Context, Source, ThemeScope};
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::{CursorIcon, Key, KeyCode, KeySet, Shortcut};
-use crate::layout::{NONE, Place, Side};
-use crate::motion::Motion;
+use crate::layout::{NONE, Place, float_bounds, float_room};
+use crate::motion::{Motion, Spring};
 use crate::paint::Ink;
 use crate::style::{Align, Sizing, Style};
 use crate::theme::Theme;
 use crate::wrap::LineBox;
+
+/// A locale's pattern with `value` in its `hole`, or after it where the pattern has none.
+struct Pattern<T> {
+    pattern: &'static str,
+    hole: &'static str,
+    value: T,
+}
+
+impl<T: Display> Display for Pattern<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (pattern, value) = (self.pattern, &self.value);
+        match pattern.split_once(self.hole) {
+            Some((before, after)) => write!(f, "{before}{value}{after}"),
+            None => write!(f, "{pattern} {value}"),
+        }
+    }
+}
 
 /// Widget kinds, part of derived ids.
 #[derive(Debug, Clone, Copy)]
@@ -158,7 +192,8 @@ enum Kind {
     Pagination,
 }
 
-const KINDS: usize = 27;
+/// How many kinds there are: one past the last.
+const KINDS: usize = Kind::Pagination as usize + 1;
 
 /// The animation slot of the focus ring, apart from those widgets use for themselves.
 const RING_SLOT: u8 = u8::MAX;
@@ -196,6 +231,28 @@ impl Size {
             Size::Medium => t.spacing * 1.75,
             Size::Large => t.spacing * 2.25,
         }
+    }
+}
+
+/// Geometry, the widget it came from when known, and whether it is a point such as the pointer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OverlayPlace(Place, Option<Id>, bool);
+
+impl From<Place> for OverlayPlace {
+    fn from(place: Place) -> Self {
+        Self(place, None, false)
+    }
+}
+
+impl Place {
+    pub(crate) fn following(self, widget: Id) -> OverlayPlace {
+        OverlayPlace(self, Some(widget), false)
+    }
+
+    /// A [`Place::At`] that is a point such as the pointer, which a float opens away from when
+    /// down or right runs short.
+    pub(crate) fn at_pointer(self) -> OverlayPlace {
+        OverlayPlace(self, None, true)
     }
 }
 
@@ -244,6 +301,8 @@ pub struct Ui<'a> {
     single_line: bool,
     /// In a disabled scope.
     disabled: bool,
+    /// The element being placed was disabled by an enclosing scope.
+    disabled_by_parent: bool,
     /// In a field with an error: controls show it in their frame.
     invalid: bool,
     text_color: Option<Color>,
@@ -251,6 +310,8 @@ pub struct Ui<'a> {
     line_height: Option<f32>,
     /// Digits of one width in text inside.
     tabular_nums: bool,
+    /// Weight, slant and family that containers give text inside.
+    font: text::InheritedFont,
     /// Form label column: last frame's width and this frame's widest so far.
     form: Option<(f32, f32)>,
     /// The popover being built, by trigger id.
@@ -264,8 +325,14 @@ pub struct Ui<'a> {
     /// In a menu: whether its items keep room for an icon, and whether one has had an icon.
     menu_icons: (bool, bool),
     pub(crate) in_modal: bool,
+    /// Inside a closing panel, including any layers declared by its content.
+    inert: bool,
+    /// The target nominated by a dialog body on its first build of an opening.
+    entry_target: Option<Option<Id>>,
     menu_bar: Option<menu_bar::BarScope>,
     menu: Option<menu::MenuScope>,
+    /// Accumulated scale factor of enclosing transformed containers (1 outside any).
+    subtree_scale: f32,
 }
 
 impl<'a> Ui<'a> {
@@ -277,11 +344,13 @@ impl<'a> Ui<'a> {
             counts: [0; KINDS],
             single_line: false,
             disabled: false,
+            disabled_by_parent: false,
             invalid: false,
             text_color: None,
             text_size: None,
             line_height: None,
             tabular_nums: false,
+            font: text::InheritedFont::default(),
             form: None,
             popover: None,
             tooltip_pending: false,
@@ -289,9 +358,17 @@ impl<'a> Ui<'a> {
             avatars: None,
             menu_icons: (false, false),
             in_modal: false,
+            inert: false,
+            entry_target: None,
             menu_bar: None,
             menu: None,
+            subtree_scale: 1.0,
         }
+    }
+
+    /// Physical pixels per local logical pixel at this point in the tree.
+    pub(crate) fn effective_scale(&self) -> f32 {
+        self.ctx.scale * self.subtree_scale
     }
 
     /// Returns the current theme, scoped within [`Ui::with_theme`]. Read it before a setting chain,
@@ -558,6 +635,11 @@ impl<'a> Ui<'a> {
 
     /// Returns the pointer position in logical pixels.
     ///
+    /// Moving the pointer asks for a frame when the hovered widget changes, while a button is
+    /// held, and over a [`canvas`](Self::canvas) or [`custom_area`](Self::custom_area) that
+    /// [tracks the pointer](Canvas::track_pointer); a move inside one widget otherwise leaves
+    /// this position as it was.
+    ///
     /// # Examples
     ///
     /// ```
@@ -569,6 +651,87 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn pointer(&self) -> Option<(f32, f32)> {
         self.ctx.input.pointer
+    }
+
+    /// Starts or stops timing frames, keeping the last 120 of them for
+    /// [`frame_times`](Self::frame_times) and [`frame_trace`](Self::frame_trace). Off by default;
+    /// turning it off forgets the frames kept. The clock is read only while frames are timed, so
+    /// timing starts with the next frame: the one this is called in has already begun.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.profile_frames(true);
+    /// # });
+    /// ```
+    pub fn profile_frames(&mut self, on: bool) {
+        self.ctx.profile_frames(on);
+    }
+
+    /// The frames timed since [`profile_frames`](Self::profile_frames) turned it on, oldest
+    /// first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// if let Some(time) = ui.frame_times().last() {
+    ///     let ms = time.total.as_secs_f64() * 1000.0;
+    ///     ui.text(format_args!("{ms:.1} ms"));
+    /// }
+    /// # });
+    /// ```
+    pub fn frame_times(&self) -> &[crate::FrameTiming] {
+        self.ctx.frame_times()
+    }
+
+    /// The frames timed since [`profile_frames`](Self::profile_frames) turned it on, as JSON for a
+    /// profiler: `{"frames":[{"input":0.012,"layout":0.345,"paint":0.210,"total":0.601}]}`, each
+    /// phase in milliseconds, oldest first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.profile_frames(true);
+    /// assert!(ui.frame_trace().starts_with("{\"frames\":["));
+    /// # });
+    /// ```
+    pub fn frame_trace(&self) -> String {
+        self.ctx.frame_trace()
+    }
+
+    /// Outlines the focused widget with its id, role and bounds, and keeps the focus changes for
+    /// [`focus_history`](Self::focus_history). Off by default. While it is on, the whole frame is
+    /// redrawn each time it is drawn, so that the outline leaves nothing behind.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.inspect_focus(true);
+    /// # });
+    /// ```
+    pub fn inspect_focus(&mut self, on: bool) {
+        self.ctx.inspect_focus(on);
+    }
+
+    /// The focus changes since [`inspect_focus`](Self::inspect_focus) turned it on, oldest first,
+    /// up to 32, each with the widget focused and what moved it there.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let changes = ui.focus_history().to_vec();
+    /// for change in changes {
+    ///     ui.text(format_args!("{:?} {:?}", change.id, change.via));
+    /// }
+    /// # });
+    /// ```
+    pub fn focus_history(&self) -> &[crate::FocusChange] {
+        self.ctx.focus_history()
     }
 
     /// Makes the widget behind `response` handle touch drags instead of scrolling.
@@ -595,8 +758,9 @@ impl<'a> Ui<'a> {
 
     /// Focuses the widget of `response` (this or the previous frame) and scrolls it into view.
     ///
-    /// Takes effect this frame. Widgets that cannot take focus, such as disabled ones, ignore it.
-    /// A request outside an open modal waits until the widget is reachable.
+    /// Takes effect this frame. Widgets that cannot take focus ignore it, including disabled
+    /// buttons unless they explicitly [keep focus available](Element::focusable_when_disabled).
+    /// An otherwise valid request outside an open modal waits until the widget is reachable.
     ///
     /// # Examples
     ///
@@ -611,7 +775,40 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn focus(&mut self, response: &Response) {
-        self.ctx.request_widget_focus(response.id);
+        if !self.inert {
+            self.ctx.request_widget_focus(response.id);
+        }
+    }
+
+    /// Nominates the initial keyboard focus of the regular dialog being built.
+    ///
+    /// Call from [`Dialog::children`] or [`Dialog::children_with_viewport`] with a response from
+    /// that dialog. The last nomination is considered once per opening, including when reopened.
+    /// An unavailable, disabled, or out-of-dialog target is ignored, not retried later. Outside
+    /// the first build of an opening this does nothing. Use [`Self::focus`] to move focus later.
+    /// A higher modal takes precedence; an entry request does not wait behind it.
+    /// A successful explicit [`Self::focus`] request takes precedence.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// if ui.button("Review").clicked() {
+    ///     ui.open_dialog("review");
+    /// }
+    /// ui.dialog("review").title("Review changes").children(|ui| {
+    ///     let back = ui.button("Back").response();
+    ///     ui.focus_on_open(&back);
+    ///     ui.button("Continue");
+    /// });
+    /// # });
+    /// ```
+    pub fn focus_on_open(&mut self, response: &Response) {
+        if !self.inert
+            && let Some(target) = &mut self.entry_target
+        {
+            *target = Some(response.id);
+        }
     }
 
     /// Takes the keyboard focus from the widget that has it, for an app that reads the keys and
@@ -641,7 +838,9 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn clear_focus(&mut self) {
-        self.ctx.clear_focus();
+        if !self.inert {
+            self.ctx.clear_focus();
+        }
     }
 
     /// Scrolls the enclosing scroll areas just enough to show the widget of `response`, this or
@@ -674,7 +873,8 @@ impl<'a> Ui<'a> {
         self.in_modal || !(self.ctx.modal.is_some() || self.ctx.modal_before)
     }
 
-    /// Writes `text` to the clipboard after this frame (the X11 clipboard on Linux).
+    /// Writes `text` to the clipboard after this frame. On Linux that is the X11 clipboard, or the
+    /// compositor's own on Wayland where it offers the `ext-data-control` protocol.
     ///
     /// # Examples
     ///
@@ -692,7 +892,7 @@ impl<'a> Ui<'a> {
 
     /// Writes `image` to the clipboard after this frame, as PNG and in the form the system keeps
     /// images in, for pasting into other programs. Images are written on Windows, macOS, iOS and
-    /// Linux (the X11 clipboard); Android and the web keep the clipboard as it is.
+    /// Linux. Android and the web keep the clipboard as it is.
     ///
     /// # Examples
     ///
@@ -711,9 +911,8 @@ impl<'a> Ui<'a> {
         self.ctx.write_image = Some(crate::platform::set_clipboard_image);
     }
 
-    /// Reads the clipboard's text (the X11 clipboard on Linux), `None` if it holds none. Text
-    /// copied earlier in this frame is returned, though it is written only after the frame, and
-    /// an image copied then leaves none.
+    /// Reads the clipboard's text, `None` if it holds none. Text copied earlier in this frame is
+    /// returned, though it is written only after the frame, and an image copied then leaves none.
     ///
     /// Read it when the user asks, such as from a Paste button, not every frame: the system can
     /// take a moment to answer, up to half a second on Linux, and iOS asks the user for permission
@@ -746,8 +945,8 @@ impl<'a> Ui<'a> {
     ///
     /// Read it when the user pastes, as [`Response::pasted`] reports for a text input, or asks,
     /// not every frame: the image may be converted to PNG first. Images are read on Windows,
-    /// macOS, iOS and Linux (the X11 clipboard); Android and the web give `None`. iOS asks the
-    /// user for permission when the image comes from another app.
+    /// macOS, iOS and Linux. Android and the web give `None`. iOS asks the user for permission
+    /// when the image comes from another app.
     ///
     /// # Examples
     ///
@@ -772,6 +971,10 @@ impl<'a> Ui<'a> {
     }
 
     /// Sets the pointer shape. Call it every frame that needs it.
+    ///
+    /// A shape that follows the pointer inside a widget needs a frame on every move, which a
+    /// [`canvas`](Self::canvas) or [`custom_area`](Self::custom_area) asks for with
+    /// [`track_pointer`](Canvas::track_pointer).
     ///
     /// # Examples
     ///
@@ -887,6 +1090,46 @@ impl<'a> Ui<'a> {
         self.ctx.input.file_hover
     }
 
+    /// Returns the text dropped onto the window from another program this frame, such as a
+    /// selection or a link. On Windows and macOS only: elsewhere it is `None`.
+    ///
+    /// Where it was dropped is where the pointer is: a widget with
+    /// [`hovered`](Response::hovered) is the one it landed on. A [`text_input`](Self::text_input)
+    /// takes dropped text at the place it was dropped, and the text is still returned here.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut note = String::new();
+    /// # cpui::doctest::show(move |ui| {
+    /// let zone = ui.button("Drop a link here").outline().response();
+    /// if zone.hovered()
+    ///     && let Some(text) = ui.dropped_text()
+    /// {
+    ///     note = text.trim().to_owned();
+    /// }
+    /// # });
+    /// ```
+    pub fn dropped_text(&self) -> Option<&str> {
+        self.ctx.input.dropped_text.as_deref()
+    }
+
+    /// Returns whether text is being dragged over the window from another program, for a drop
+    /// hint. On Windows and macOS only: elsewhere it is false.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// if ui.text_hovering() {
+    ///     ui.text("Release to insert the text").muted();
+    /// }
+    /// # });
+    /// ```
+    pub fn text_hovering(&self) -> bool {
+        self.ctx.input.text_hover
+    }
+
     /// Sets the window title. Setting the same title again, as every frame may, costs nothing.
     ///
     /// # Examples
@@ -913,6 +1156,30 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn window_size(&self) -> (f32, f32) {
         self.renderer.logical_size()
+    }
+
+    /// Returns the combined [container scale](Container::scale) active for the current subtree.
+    ///
+    /// Gives window logical pixels per local logical pixel, excluding display scale and window
+    /// zoom, and resets to `1.0` inside overlays and popups. For custom widgets and canvases,
+    /// subtract a [`Response::rect`] origin from [`Ui::pointer`] and divide by this factor to get
+    /// local coordinates.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.row().scale(2.0).children(|ui| {
+    ///     let area = ui.canvas(100, 20).paint(|_| {});
+    ///     if let Some((x, _)) = ui.pointer() {
+    ///         let local_x = (x - area.rect().x) / ui.subtree_scale();
+    ///         # let _ = local_x;
+    ///     }
+    /// });
+    /// # });
+    /// ```
+    pub fn subtree_scale(&self) -> f32 {
+        self.subtree_scale
     }
 
     /// Returns the display's scale: physical pixels per logical pixel, as [`Frame::scale`] gives
@@ -958,8 +1225,8 @@ impl<'a> Ui<'a> {
         self.renderer.font_system()
     }
 
-    /// Returns the time since the interface started, as of this frame. A clock for animations
-    /// that also works in the browser, where `std::time::Instant` does not.
+    /// Returns the time since the first frame of the interface, as of this frame. A clock for
+    /// animations that also works in the browser, where `std::time::Instant` does not.
     ///
     /// # Examples
     ///
@@ -975,6 +1242,12 @@ impl<'a> Ui<'a> {
     }
 
     /// Keeps redrawing at the display's refresh rate after this frame.
+    ///
+    /// Each of these frames runs `ui` and costs processor time and energy, in the app and in the
+    /// system's compositor. When the picture changes only now and then, ask for the frame at its
+    /// next change with [`request_repaint_after`](Ui::request_repaint_after). For art that moves
+    /// on its own, an [animated](crate::Element::animated) custom area is drawn again without
+    /// running `ui`.
     ///
     /// # Examples
     ///
@@ -1065,13 +1338,18 @@ impl<'a> Ui<'a> {
     /// not inherited.
     pub(crate) fn float_layer<R>(
         &mut self,
-        place: Place,
+        place: impl Into<OverlayPlace>,
         style: Style,
         interactive: bool,
         f: impl FnOnce(&mut Ui<'a>) -> R,
     ) -> (R, Id, u32) {
         let id = self.next_id(Kind::Overlay);
-        let node = self.ctx.tree.open_float(style, place);
+        let OverlayPlace(place, widget, at_pointer) = place.into();
+        self.ctx.track_overlay_anchor(place, widget);
+        let node = match at_pointer {
+            true => self.ctx.tree.open_pointer_float(style, place),
+            false => self.ctx.tree.open_float(style, place),
+        };
         self.ctx.elements.push(Content::Box);
         if interactive {
             self.ctx.widgets.push((id, node));
@@ -1081,7 +1359,9 @@ impl<'a> Ui<'a> {
             self.text_size.take(),
             self.line_height.take(),
             std::mem::take(&mut self.tabular_nums),
+            std::mem::take(&mut self.font),
             std::mem::take(&mut self.single_line),
+            std::mem::replace(&mut self.subtree_scale, 1.0),
         );
         let result = self.nested(id, f);
         (
@@ -1089,33 +1369,47 @@ impl<'a> Ui<'a> {
             self.text_size,
             self.line_height,
             self.tabular_nums,
+            self.font,
             self.single_line,
+            self.subtree_scale,
         ) = inherited;
         self.ctx.tree.close();
         (result, id, node)
     }
 
-    /// A floating panel with a scrolling body, at least `margin` from the window's top and bottom.
-    /// Padding goes inside the scroll area, whose clip would otherwise cut focus rings.
+    /// A floating panel with a scrolling body, at least `margin` from the window's edges and the
+    /// anchor, taking at most the room on the roomier side of its anchor. Padding goes inside the
+    /// scroll area, whose clip would otherwise cut focus rings.
     pub(crate) fn panel_layer<R>(
         &mut self,
-        place: Place,
+        place: impl Into<OverlayPlace>,
         style: Style,
         margin: f32,
         f: impl FnOnce(&mut Ui<'a>) -> R,
     ) -> (R, Id, u32) {
-        let (_, window) = self.renderer.logical_size();
+        let (width, height) = self.renderer.logical_size();
+        let place = place.into();
+        let window = Rect::new(0.0, 0.0, width, height);
+        let bounds = float_bounds(place.0, place.2, window, self.ctx.tree.screen);
+        let room = float_room(place.0, bounds);
         let border = style.border.map_or(0.0, |(width, _)| width);
-        let body = Style::column()
-            .w_fill()
-            .gap(style.gap)
-            .padding(style.padding)
-            .max_h((window - 2.0 * margin - 2.0 * border).max(0.0));
-        let panel = Style {
+        let mut panel = Style {
             gap: 0.0,
             padding: Default::default(),
             ..style
         };
+        // Bounded, so that a panel that clips still grows with its content, up to here.
+        let limit = (room - 2.0 * margin - 2.0 * border).max(0.0);
+        panel.max_height = style.max_height.min(limit);
+        let mut body = Style::column()
+            .w_fill()
+            .gap(style.gap)
+            .padding(style.padding)
+            .max_h(panel.max_height);
+        // A set height is passed on, so that a spacer in the content reaches the bottom.
+        if matches!(style.height, Sizing::Fixed(_)) {
+            body = body.h_fill();
+        }
         self.float_layer(place, panel, true, |ui| {
             ui.scroll_area(body, false, ScrollSetup::default(), f)
         })
@@ -1141,7 +1435,7 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn available_width(&mut self) -> f32 {
         let (id, node) = (self.parent, self.ctx.tree.current());
-        let window = self.renderer.logical_size().0;
+        let window = self.renderer.logical_size().0 / self.subtree_scale;
         if node == NONE {
             return window;
         }
@@ -1203,6 +1497,31 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn separator(&mut self) {
         self.rule(Style::default().w_fill().h(1));
+    }
+
+    /// A line across with `text` in the middle of it, such as "or" between two ways to go on.
+    ///
+    /// A text too long for the width ends with an ellipsis. Screen readers read the text, and
+    /// not the lines.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.button("Continue with a passkey");
+    /// ui.labeled_separator("or");
+    /// ui.button("Continue with email");
+    /// # });
+    /// ```
+    pub fn labeled_separator(&mut self, text: impl Display) {
+        let gap = self.ctx.theme.spacing * 1.5;
+        self.row().w_fill().gap(gap).children(|ui| {
+            // The lines share what the text leaves, and keep a stub each beside a long one.
+            let line = Style::default().w_fill().h(1).min_w(gap);
+            ui.rule(line);
+            ui.text(text).text_sm().muted().truncate();
+            ui.rule(line);
+        });
     }
 
     /// A line down a row, as tall as the row, between groups of buttons in a toolbar.
@@ -1275,6 +1594,80 @@ impl<'a> Ui<'a> {
     pub fn animate_with(&mut self, key: impl Hash, target: f32, motion: Motion) -> f32 {
         let id = self.parent.with(("animate", key));
         self.ctx.animate_with(id, 0, target, motion)
+    }
+
+    /// Moves a value toward `target` with a critically damped spring, keeping its velocity when
+    /// the target changes. A new key starts at `target`; a theme with `motion` 0 snaps to it.
+    ///
+    /// The value is a scalar in whatever units the caller uses, such as logical pixels. Redraws
+    /// are requested only until it settles.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Rect;
+    /// # let mut selected = 0;
+    /// # cpui::doctest::show(move |ui| {
+    /// let target = 60.0 * selected as f32;
+    /// let x = ui.spring("marker", target);
+    /// ui.canvas(200, 8).paint(|p| {
+    ///     let accent = p.theme().accent;
+    ///     p.rect(Rect::new(x, 0.0, 8.0, 8.0), accent);
+    /// });
+    /// # });
+    /// ```
+    pub fn spring(&mut self, key: impl Hash, target: f32) -> f32 {
+        self.spring_with(key, target, Spring::critically_damped())
+    }
+
+    /// Like [`Ui::spring`], with its own [`Spring`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{Rect, Spring};
+    /// # let mut open = false;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.checkbox(&mut open, "Show details");
+    /// let spring = Spring::critically_damped().frequency(30.0);
+    /// let y = ui.spring_with("details", if open { 0.0 } else { -40.0 }, spring);
+    /// ui.canvas(200, 8).paint(|p| {
+    ///     let accent = p.theme().accent;
+    ///     p.rect(Rect::new(0.0, y + 40.0, 200.0, 8.0), accent);
+    /// });
+    /// # });
+    /// ```
+    pub fn spring_with(&mut self, key: impl Hash, target: f32, spring: Spring) -> f32 {
+        let id = self.parent.with(("spring", key));
+        self.ctx.spring_with(id, target, spring)
+    }
+
+    /// Places the spring under `key` at `value`, at rest, clearing its velocity. Use it when a
+    /// custom widget takes over direct manipulation, then call [`Ui::spring`] again when it
+    /// lets go.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Rect;
+    /// # let mut dragging = false;
+    /// # let pointer_x = 40.0;
+    /// # cpui::doctest::show(move |ui| {
+    /// let x = if dragging {
+    ///     ui.snap_spring("marker", pointer_x)
+    /// } else {
+    ///     ui.spring("marker", 60.0)
+    /// };
+    /// ui.canvas(200, 8).paint(|p| {
+    ///     let accent = p.theme().accent;
+    ///     p.rect(Rect::new(x, 0.0, 8.0, 8.0), accent);
+    /// });
+    /// # });
+    /// ```
+    pub fn snap_spring(&mut self, key: impl Hash, value: f32) -> f32 {
+        let id = self.parent.with(("spring", key));
+        self.ctx.snap_spring(id, value);
+        value
     }
 
     /// Returns a copy of the state under `key`, created with `init` the first time.
@@ -1375,7 +1768,7 @@ impl<'a> Ui<'a> {
     /// focused, and the strength of its ring, which fades in. Also call [`Self::focus_order`] once
     /// the node exists.
     fn take_focus(&mut self, id: Id, keys: KeySet) -> (bool, f32) {
-        if self.disabled {
+        if self.disabled || self.inert {
             return (false, 0.0);
         }
         let ctx = &mut *self.ctx;
@@ -1384,6 +1777,12 @@ impl<'a> Ui<'a> {
             ctx.focus_claimed = true;
             ctx.focus_visible = false;
         }
+        self.focus_state(id, keys)
+    }
+
+    /// The keyboard focus and ring without also taking focus from a pointer press.
+    fn focus_state(&mut self, id: Id, keys: KeySet) -> (bool, f32) {
+        let ctx = &mut *self.ctx;
         let focused = ctx.focus == Some(id);
         if focused {
             ctx.claim_keys(keys);
@@ -1460,6 +1859,13 @@ impl<'a> Ui<'a> {
         target.is_some_and(|t| t == id || self.ctx.widgets[widgets..].iter().any(|&(w, _)| w == t))
     }
 
+    /// As [`within`](Self::within), for the widget a click was on, but not one in a popup or dialog
+    /// declared inside, which is on a layer above.
+    fn clicked_within(&self, id: Id, widgets: usize, target: Option<Id>) -> bool {
+        let shown = |(x, y)| self.ctx.pointer_in_widget(id, x, y).is_some();
+        self.within(id, widgets, target) && self.ctx.input.pointer.is_some_and(shown)
+    }
+
     /// Adds a Tab stop. A disabled widget is none, though a [field](Ui::field) still names it.
     fn focus_order(&mut self, id: Id, node: u32) {
         self.ctx.first_control.get_or_insert(id);
@@ -1477,8 +1883,18 @@ impl<'a> Ui<'a> {
         }
     }
 
-    fn activated(&self, focused: bool) -> bool {
-        focused && (self.ctx.input.keys.iter()).any(|k| matches!(k, Key::Space | Key::Enter))
+    fn activated(&mut self, focused: bool) -> bool {
+        let activated = focused
+            && self
+                .ctx
+                .input
+                .widget_keys()
+                .iter()
+                .any(|k| matches!(k, Key::Space | Key::Enter));
+        if activated {
+            self.ctx.keyboard_activation = self.ctx.focus;
+        }
+        activated
     }
 
     /// Moves among `len` (> 0) choices, applying keys in the order they arrived. The arrows stop
@@ -1494,7 +1910,7 @@ impl<'a> Ui<'a> {
     ) -> (Option<usize>, bool) {
         let on = |&i: &usize| !self.is_off(off, i);
         let mut changed = false;
-        for &key in &self.ctx.input.keys {
+        for &key in self.ctx.input.widget_keys() {
             let next = match key {
                 _ if ends.is_some_and(|(first, _)| key == first) => (0..len).find(on),
                 _ if ends.is_some_and(|(_, last)| key == last) => (0..len).rfind(on),
@@ -1522,10 +1938,37 @@ impl<'a> Ui<'a> {
         (start, items.len() as u32)
     }
 
+    fn disabled_indices(&self, off: (u32, u32)) -> &[u32] {
+        &self.ctx.disabled_items[off.0 as usize..off.1 as usize]
+    }
+
     /// Whether the option at `index` is among those noted as `off`.
     fn is_off(&self, off: (u32, u32), index: usize) -> bool {
-        let items = &self.ctx.disabled_items[off.0 as usize..off.1 as usize];
-        items.binary_search(&(index as u32)).is_ok()
+        self.disabled_indices(off).binary_search(&(index as u32)).is_ok()
+    }
+
+    /// Checks just the disabled options when clearing a choice or removing a chip by value.
+    fn value_is_off<V: PartialEq, T>(
+        &self,
+        options: &[(V, T)],
+        off: (u32, u32),
+        value: &V,
+    ) -> bool {
+        self.disabled_indices(off).iter().any(|&i| options[i as usize].0 == *value)
+    }
+
+    /// The default, if clearing a single choice would change it. It need not be an option.
+    fn clear_value<V: PartialEq, T>(
+        &self,
+        clear: Option<fn() -> V>,
+        options: &[(V, T)],
+        off: (u32, u32),
+        current: &V,
+    ) -> Option<V> {
+        clear
+            .filter(|_| !self.disabled)
+            .map(|default| default())
+            .filter(|v| v != current && !self.value_is_off(options, off, v))
     }
 
     /// Returns whether `key` was pressed while the widget of `response` had focus. For a
@@ -1548,7 +1991,9 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn key_pressed_on(&self, response: &Response, key: Key) -> bool {
-        response.focused && self.ctx.has_focus(response.id) && self.ctx.input.keys.contains(&key)
+        response.focused
+            && self.ctx.has_focus(response.id)
+            && self.ctx.input.widget_keys().contains(&key)
     }
 
     /// Whether the Back button of a mouse or a keyboard was pressed, for going back in a history.
@@ -1698,7 +2143,7 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn tooltip(&mut self, response: &Response, text: impl Display) {
         let text = self.push_text(text);
-        self.tooltip_range(response, text, None, Side::Bottom, Align::Start, None);
+        self.tooltip_range(response, text, None);
     }
 
     /// Shows the tooltip `text` as [`tooltip`](Ui::tooltip) does, on the side of the widget, with
@@ -1796,8 +2241,12 @@ impl<'a> Ui<'a> {
 
     /// Interaction from the previous frame's position and the input so far; disabled gets none.
     fn respond(&mut self, id: Id) -> Response {
-        let live = !self.disabled;
-        let focused = live && self.ctx.focus == Some(id);
+        self.respond_with_focus(id, !self.disabled)
+    }
+
+    fn respond_with_focus(&mut self, id: Id, focusable: bool) -> Response {
+        let live = !self.disabled && !self.inert;
+        let focused = focusable && self.ctx.focus == Some(id);
         if focused {
             self.ctx.focus_holders.push(id);
         }
@@ -1891,7 +2340,17 @@ impl<'a> Ui<'a> {
         let metrics = LineBox::new(&m, face.size, spec.line_height);
         // Minimum width: the widest unbreakable unit when wrapping, the ellipsis when truncating.
         let (content, min) = if wrap {
-            let (w, min) = ctx.labels.widths(face, s, || crate::wrap::measure(s, width));
+            let source = Source {
+                font: face,
+                text: s,
+                runs: &[],
+            };
+            let (w, min) = ctx.labels.widths(source, || {
+                crate::wrap::measure(
+                    s,
+                    crate::wrap::LabelMeasure::new(self.renderer.font_system(), face, s),
+                )
+            });
             (w.ceil(), Some(min.ceil()))
         } else {
             (

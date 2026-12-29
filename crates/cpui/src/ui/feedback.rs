@@ -2,11 +2,14 @@
 
 use std::fmt::Display;
 use std::ops::Range;
+use std::time::Duration;
 
 use cpui_render::Color;
 
 use super::{Element, IconName, IconSource, Kind, Response, Ui, Widget};
 use crate::element::Content;
+use crate::id::Id;
+use crate::input::KeySet;
 use crate::style::{Align, Style};
 use crate::theme::Theme;
 
@@ -44,16 +47,26 @@ impl Tone {
     /// (tinted background, text color). The text is darkened or lightened as needed to stay
     /// readable on the tint.
     pub(super) fn colors(self, t: &Theme) -> (Color, Color) {
-        let (color, strength) = match self {
+        let strength = match self {
             Tone::Neutral => return (t.muted, t.foreground),
-            Tone::Accent => (t.accent, 0.14),
-            Tone::Success => (t.success, 0.14),
-            Tone::Warning => (t.warning, 0.16),
-            Tone::Danger => (t.danger, 0.14),
+            Tone::Warning => 0.16,
+            _ => 0.14,
         };
+        let color = self.solid(t);
         let tint = t.background.mix(color.alpha(1.0), strength).alpha(1.0);
         let text = crate::theme::readable(color, tint, t.foreground);
         (color.alpha(strength), text)
+    }
+
+    /// The tone's color at full strength, for marks and bars.
+    pub(super) fn solid(self, t: &Theme) -> Color {
+        match self {
+            Tone::Neutral => t.muted_foreground,
+            Tone::Accent => t.accent,
+            Tone::Success => t.success,
+            Tone::Warning => t.warning,
+            Tone::Danger => t.danger,
+        }
     }
 
     pub(super) fn icon(self) -> IconName {
@@ -167,6 +180,7 @@ pub struct Badge {
     text: Range<u32>,
     tone: Tone,
     icon: Option<IconSource>,
+    closable: bool,
 }
 
 impl<'a> Ui<'a> {
@@ -188,6 +202,7 @@ impl<'a> Ui<'a> {
             text,
             tone: Tone::Neutral,
             icon: None,
+            closable: false,
         };
         Element::new(self, badge)
     }
@@ -195,23 +210,90 @@ impl<'a> Ui<'a> {
 
 tones!(Badge, "ui.badge(\"Beta\")");
 
+impl Element<'_, '_, Badge> {
+    /// Adds a button that closes the badge, as on the tags of an item or the filters of a
+    /// search. The application owns whether it shows: stop showing it once
+    /// [`closed`](Self::closed) reports the button pressed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut tags = vec!["urgent", "design"];
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.row().gap(6).children(|ui| {
+    ///     tags.retain(|tag| !ui.badge(tag).closable().closed());
+    /// });
+    /// # });
+    /// ```
+    pub fn closable(self) -> Self {
+        self.with(|badge| badge.closable = true)
+    }
+
+    /// Shows the badge and returns whether its [close button](Self::closable) was pressed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let closed = ui.badge("In stock").success().closable().closed();
+    /// # });
+    /// ```
+    pub fn closed(self) -> bool {
+        self.response().closed()
+    }
+}
+
 impl Widget for Badge {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         let id = ui.next_id(Kind::Badge);
-        let response = ui.respond(id);
+        let mut response = ui.respond(id);
         let t = ui.ctx.theme;
         let (bg, fg) = self.tone.colors(&t);
         let style = Style::row().px(8).py(2).gap(4).bg(bg).rounded(9999);
+        // The close button's circle is as far from the end as from the top and bottom.
+        let style = if self.closable { style.pr(2) } else { style };
         let node = ui.open(style, Content::Box);
         ui.decoration(id, node);
         if let Some(icon) = self.icon {
             ui.icon_slot(&icon, t.font_size_sm + 1.0, fg);
         }
         ui.text_leaf_range(self.text.clone(), t.font_size_sm, fg, false);
+        if self.closable {
+            response.closed = ui.badge_close(id.with("close"), self.text.clone(), fg);
+        }
         ui.ctx.tree.close();
         let access = ui.describe(id, node, accesskit::Role::Label);
         access.value = self.text;
         response
+    }
+}
+
+impl Ui<'_> {
+    /// The button `id` closing the badge showing `text` in the color `color`, a circle as tall as
+    /// the text: a regular button would make the badge taller. Returns whether it was pressed.
+    fn badge_close(&mut self, id: Id, text: Range<u32>, color: Color) -> bool {
+        let response = self.respond(id);
+        let (focused, ring) = self.take_focus(id, KeySet::ACTIVATE);
+        let (t, disabled) = (self.ctx.theme, self.disabled);
+        let hover = self.ctx.animate(id, 0, f32::from(response.hovered));
+        let tint = if response.pressed { 0.2 } else { 0.12 * hover };
+        let size = self.glyph_height(t.font_size_sm);
+        let style = Style::row()
+            .size(size, size)
+            .center()
+            .rounded(size / 2.0)
+            .bg(color.alpha(tint))
+            .dimmed(&t, disabled)
+            .focus_ring(&t, ring);
+        let button = self.open(style, Content::Box);
+        self.interactive(id, button);
+        self.icon_leaf(IconName::Close, t.font_size_sm - 2.0, color);
+        self.ctx.tree.close();
+        // Named alike on every badge, and told apart by the text of the one it closes.
+        let label = self.push_text(self.ctx.locale().close);
+        let access = self.describe(id, button, accesskit::Role::Button);
+        (access.label, access.description, access.disabled) = (label, text, disabled);
+        response.clicked || self.activated(focused)
     }
 }
 
@@ -377,7 +459,9 @@ pub struct Spinner {
 }
 
 impl<'a> Ui<'a> {
-    /// A spinner for work of unknown length. It redraws continuously.
+    /// A spinner for work of unknown length. It is drawn again only when it turns a spoke, 8
+    /// times a second. To show a result as soon as it is ready, ask for that frame with a
+    /// [`Waker`](crate::Waker).
     ///
     /// # Examples
     ///
@@ -398,8 +482,10 @@ impl<'a> Ui<'a> {
     }
 
     pub(super) fn spinner_leaf(&mut self, size: f32, color: Color) {
-        let elapsed = (self.ctx.now()).saturating_duration_since(self.ctx.epoch).as_secs_f32();
-        let head = (elapsed * TURNS_PER_SECOND * SPOKES as f32).floor() as usize % SPOKES;
+        // It turns a spoke at a time, and between two the picture does not change.
+        let step = Duration::from_secs_f32(1.0 / (TURNS_PER_SECOND * SPOKES as f32));
+        let steps = u32::try_from(self.elapsed().as_nanos() / step.as_nanos()).unwrap_or(0);
+        let head = steps as usize % SPOKES;
         self.canvas(size, size).decoration().paint(|p| {
             let c = size / 2.0;
             for i in 0..SPOKES {
@@ -416,7 +502,10 @@ impl<'a> Ui<'a> {
                 );
             }
         });
-        self.ctx.repaint = true;
+        // A covered window is drawn again once it shows.
+        if !self.ctx.covered {
+            self.ctx.turn_at(self.ctx.epoch + step * steps.saturating_add(1));
+        }
     }
 }
 
@@ -519,6 +608,7 @@ pub struct Empty<'u, 'a> {
     title: Range<u32>,
     description: Option<Range<u32>>,
     icon: Option<IconSource>,
+    tone: Tone,
     shown: bool,
 }
 
@@ -546,12 +636,31 @@ impl<'a> Ui<'a> {
             title,
             description: None,
             icon: None,
+            tone: Tone::Neutral,
             shown: false,
         }
     }
 }
 
 impl<'a> Empty<'_, 'a> {
+    /// Colors the icon and its tile, for the page after something succeeded or failed. Without
+    /// an [`icon`](Self::icon), a tone other than neutral shows its own.
+    ///
+    /// Screen readers are not told the color, so say what happened in the title.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # use cpui::Tone;
+    /// ui.empty("Payment received").tone(Tone::Success);
+    /// # });
+    /// ```
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
     /// A large muted icon above the title.
     ///
     /// # Examples
@@ -605,15 +714,18 @@ impl<'a> Empty<'_, 'a> {
             self.description.clone(),
             self.icon.clone(),
         );
+        let tone = self.tone;
+        let icon = icon.or((tone != Tone::Neutral).then(|| tone.icon().into()));
+        let (tint, color) = tone.colors(&t);
         let outer = Style::column().fill().center().p(t.spacing * 3.0);
         self.ui.container(outer).children(|ui| {
             let inner = Style::column().max_w(t.wider(400.0)).items_center();
             ui.container(inner).children(|ui| {
                 // The icon sits in a tile, as a picture of what is missing.
                 if let Some(icon) = icon {
-                    let tile = Style::row().w(40).h(40).center().rounded(t.radius_lg).bg(t.muted);
+                    let tile = Style::row().w(40).h(40).center().rounded(t.radius_lg).bg(tint);
                     ui.container(tile).children(|ui| {
-                        ui.icon_slot(&icon, 22.0, t.foreground);
+                        ui.icon_slot(&icon, 22.0, color);
                     });
                     ui.container(Style::default().h(t.spacing * 2.0));
                 }
@@ -636,7 +748,7 @@ impl<'a> Empty<'_, 'a> {
 
 impl Drop for Empty<'_, '_> {
     fn drop(&mut self) {
-        if !self.shown {
+        if !self.shown && !std::thread::panicking() {
             self.build(|_| {}, false);
         }
     }

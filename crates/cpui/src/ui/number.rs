@@ -1,7 +1,7 @@
 //! Number input and number types.
 
-use std::fmt::Write as _;
-use std::ops::RangeInclusive;
+use std::fmt::{self, Display};
+use std::ops::{Range, RangeInclusive};
 use std::time::Duration;
 
 use super::{Element, Kind, Response, Size, Ui, Widget};
@@ -15,7 +15,7 @@ const REPEAT_AFTER: Duration = Duration::from_millis(400);
 const REPEAT_EVERY: Duration = Duration::from_millis(80);
 
 mod sealed {
-    pub trait Sealed: Sized {
+    pub trait Sealed: Sized + 'static + std::fmt::LowerExp {
         fn interpolate(lo: Self, hi: Self, at: f64, step: Option<Self>) -> Self;
         fn fraction(self, lo: Self, hi: Self) -> f64;
     }
@@ -55,7 +55,7 @@ pub trait Num: Copy + PartialOrd + sealed::Sealed {
     fn parse(text: &str) -> Option<Self>;
     /// Floats keep `decimals` places.
     #[doc(hidden)]
-    fn write_to(self, decimals: usize, out: &mut String);
+    fn write_to(self, decimals: usize, out: &mut dyn fmt::Write);
     /// Two NaNs are equal, or a widget bound to NaN would report a change every frame.
     #[doc(hidden)]
     fn same(self, other: Self) -> bool;
@@ -111,7 +111,7 @@ macro_rules! integers {
                     value.is_finite().then(|| Self::from_f64(value))
                 })
             }
-            fn write_to(self, _decimals: usize, out: &mut String) {
+            fn write_to(self, _decimals: usize, out: &mut dyn fmt::Write) {
                 let _ = write!(out, "{self}");
             }
             fn same(self, other: Self) -> bool {
@@ -123,6 +123,29 @@ macro_rules! integers {
 
 integers!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
+/// The fewest decimal places that write `value` exactly at its own precision, or `None` when it
+/// has more than an `f64` keeps, as `1.0 / 3.0` does.
+pub(super) fn places<N: Num>(value: N) -> Option<u32> {
+    let wide = value.to_f64();
+    (0..=f64::DIGITS).find(|&places| {
+        let scale = 10_f64.powi(places as i32);
+        N::from_f64((wide * scale).round() / scale) == value
+    })
+}
+
+/// `sum`, of `value` and `step`, rounded to the more decimal places of the two, so that the
+/// rounding errors of binary fractions do not add up.
+fn snap<N: Num>(sum: f64, value: N, step: N) -> N {
+    if let Some((a, b)) = places(value).zip(places(step)) {
+        let scale = 10_f64.powi(a.max(b) as i32);
+        let scaled = sum * scale;
+        if scaled.is_finite() {
+            return N::from_f64(scaled.round() / scale);
+        }
+    }
+    N::from_f64(sum)
+}
+
 macro_rules! floats {
     ($($t:ty),*) => {$(
         impl sealed::Sealed for $t {
@@ -130,14 +153,15 @@ macro_rules! floats {
                 let (start, end) = (lo.to_f64(), hi.to_f64());
                 let span = end - start;
                 let offset = at * span;
-                let Some(step) = step.map(Num::to_f64) else {
+                let Some(step) = step else {
                     return Num::clamp_to(Self::from_f64(start + offset), lo, hi);
                 };
-                if offset >= span - (span % step) * 0.5 {
+                let by = step.to_f64();
+                if offset >= span - (span % by) * 0.5 {
                     return hi;
                 }
-                let offset = (offset / step).round() * step;
-                Num::clamp_to(Self::from_f64(start + offset), lo, hi)
+                let sum = start + (offset / by).round() * by;
+                Num::clamp_to(snap(sum, lo, step), lo, hi)
             }
             fn fraction(self, lo: Self, hi: Self) -> f64 {
                 (self.to_f64() - lo.to_f64()) / (hi.to_f64() - lo.to_f64())
@@ -165,12 +189,13 @@ macro_rules! floats {
                 if self.is_nan() { lo } else { self.max(lo).min(hi) }
             }
             fn offset(self, step: Self, up: bool) -> Self {
-                if up { self + step } else { self - step }
+                let by = if up { step.to_f64() } else { -step.to_f64() };
+                snap(self.to_f64() + by, self, step)
             }
             fn parse(text: &str) -> Option<Self> {
                 text.parse::<$t>().ok().filter(|value| value.is_finite())
             }
-            fn write_to(self, decimals: usize, out: &mut String) {
+            fn write_to(self, decimals: usize, out: &mut dyn fmt::Write) {
                 let _ = write!(out, "{self:.decimals$}");
             }
             fn same(self, other: Self) -> bool {
@@ -202,6 +227,8 @@ pub struct NumberInput<'v, N> {
     width: Sizing,
     size: Size,
     steppers: Steppers,
+    prefix: Range<u32>,
+    suffix: Range<u32>,
 }
 
 /// Where the − and + buttons sit.
@@ -212,6 +239,8 @@ enum Steppers {
     End,
     /// − before the field and + after it.
     Around,
+    /// Neither button is shown.
+    None,
 }
 
 impl<'a> Ui<'a> {
@@ -246,6 +275,8 @@ impl<'a> Ui<'a> {
             width: Sizing::FILL,
             size: Size::Medium,
             steppers: Steppers::End,
+            prefix: 0..0,
+            suffix: 0..0,
         };
         Element::new(self, input)
     }
@@ -326,6 +357,56 @@ impl<N: Num> Element<'_, '_, NumberInput<'_, N>> {
         self.with(|n| n.steppers = Steppers::Around)
     }
 
+    /// Omits the − and + buttons; Up and Down still step the value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut count = 1_u32;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.number_input(&mut count, 1..=9).no_steppers();
+    /// # });
+    /// ```
+    pub fn no_steppers(self) -> Self {
+        self.with(|n| n.steppers = Steppers::None)
+    }
+
+    /// Muted text inside the field before the number, such as a currency.
+    ///
+    /// It is not part of the value, and a click on it focuses the field.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # let mut price = 5;
+    /// ui.number_input(&mut price, 0..=999).prefix("$");
+    /// # });
+    /// ```
+    pub fn prefix(mut self, text: impl Display) -> Self {
+        let range = self.ui.push_text(text);
+        self.spec().prefix = range;
+        self
+    }
+
+    /// Muted text inside the field after the number, such as a unit.
+    ///
+    /// It is not part of the value, and a click on it focuses the field.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # let mut price = 5;
+    /// ui.number_input(&mut price, 0..=999).suffix("kg");
+    /// # });
+    /// ```
+    pub fn suffix(mut self, text: impl Display) -> Self {
+        let range = self.ui.push_text(text);
+        self.spec().suffix = range;
+        self
+    }
+
     /// The small size.
     ///
     /// # Examples
@@ -400,6 +481,8 @@ impl<N: Num> Widget for NumberInput<'_, N> {
             width,
             size,
             steppers,
+            prefix,
+            suffix,
         } = self;
         let (lo, hi) = N::bounds(&range);
         let decimals = match decimals {
@@ -417,11 +500,7 @@ impl<N: Num> Widget for NumberInput<'_, N> {
         let gap = ui.ctx.theme.spacing / 2.0;
         // Room for the widest value, up to about ten digits, so that the field stays readable in
         // a row sized to its content. A fixed width is kept as given.
-        let ends = [lo, hi].map(|end| {
-            let mut text = String::new();
-            end.write_to(decimals, &mut text);
-            text
-        });
+        let ends = [Shown(lo, decimals), Shown(hi, decimals)];
         let font = size.font(&ui.ctx.theme);
         let widest = match width {
             Sizing::Fixed(_) => 0.0,
@@ -438,7 +517,7 @@ impl<N: Num> Widget for NumberInput<'_, N> {
             let focused = enabled && ui.ctx.focus == Some(field);
             let mut stepped = false;
             if focused {
-                ui.ctx.input.keys.retain(|key| {
+                ui.ctx.input.widget_keys_mut().retain(|key| {
                     let up = match key {
                         Key::Up => true,
                         Key::Down => false,
@@ -449,22 +528,33 @@ impl<N: Num> Widget for NumberInput<'_, N> {
                     false
                 });
             }
-            if !focused || stepped {
+            // The app may set another value while the field has the keyboard. What it makes of a
+            // typed number right away, as by rounding, leaves the typed text alone.
+            let (seen, typed) = match focused {
+                true => ui.local("seen", || (before, false)),
+                false => (before, false),
+            };
+            let shows = |typed: N| typed.clamp_to(lo, hi).same(before);
+            let replaced =
+                !typed && !seen.same(before) && !N::parse(text.trim()).is_some_and(shows);
+            if !focused || stepped || replaced {
                 text.clear();
                 value.write_to(decimals, &mut text);
             }
             // In the order they are laid out. A button declared before the field changes the
             // text the field then shows.
-            let parts: [Option<bool>; 3] = match steppers {
-                Steppers::Start => [Some(false), Some(true), None],
-                Steppers::End => [None, Some(false), Some(true)],
-                Steppers::Around => [Some(false), None, Some(true)],
+            let parts: &[Option<bool>] = match steppers {
+                Steppers::Start => &[Some(false), Some(true), None],
+                Steppers::End => &[None, Some(false), Some(true)],
+                Steppers::Around => &[Some(false), None, Some(true)],
+                Steppers::None => &[None],
             };
             let mut input = None;
-            for part in parts {
+            for &part in parts {
                 let Some(up) = part else {
                     let field = ui.text_input(&mut text).w(inner).control_size(size);
-                    let field = field.min_text_width(widest).response();
+                    let field = field.min_text_width(widest);
+                    let field = field.affix_ranges(prefix.clone(), suffix.clone()).response();
                     if field.changed
                         && let Some(typed) = N::parse(text.trim())
                     {
@@ -490,6 +580,11 @@ impl<N: Num> Widget for NumberInput<'_, N> {
                 }
             }
             let input = input.expect("the field is one of the parts");
+            if ui.ctx.focus == Some(field) {
+                // Enter ends the typing: a value set for it is shown.
+                let typed = input.changed && !input.submitted;
+                ui.local_mut("seen", || (value, typed), |seen| *seen = (value, typed));
+            }
             // Assistive technology sees the whole widget as one spin button.
             if let Some(access) = ui.ctx.access.iter_mut().rev().find(|a| a.id == field) {
                 access.role = accesskit::Role::SpinButton;
@@ -541,4 +636,14 @@ pub(super) fn stepper_steps(ui: &mut Ui<'_>, button: &Response) -> bool {
     }
     ui.local_mut(key, || None, |kept| *kept = next);
     steps
+}
+
+/// A number written with a set count of decimal places.
+pub(super) struct Shown<N>(pub(super) N, pub(super) usize);
+
+impl<N: Num> fmt::Display for Shown<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.write_to(self.1, f);
+        Ok(())
+    }
 }

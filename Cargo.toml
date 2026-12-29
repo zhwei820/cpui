@@ -4,7 +4,7 @@ resolver = "3"
 members = ["crates/*", "tools/*"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.4.3"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -14,10 +14,10 @@ homepage = "https://cpui.io"
 authors = ["Chenyme", "DEEIX AI"]
 
 [workspace.dependencies]
-cpui = { path = "crates/cpui", version = "0.2.1" }
-cpui-render = { path = "crates/cpui-render", version = "0.2.1" }
-cpui-icons = { path = "crates/cpui-icons", version = "0.2.1", default-features = false }
-winit = { version = "0.30", features = ["android-native-activity"] }
+cpui = { path = "crates/cpui", version = "0.4.3" }
+cpui-render = { path = "crates/cpui-render", version = "0.4.3" }
+cpui-icons = { path = "crates/cpui-icons", version = "0.4.3", default-features = false }
+winit = { version = "0.30.13", features = ["android-native-activity"] }
 # Text shaping.
 harfrust = "0.16.2"
 # Font tables, glyph outlines with hinting, color and bitmap glyphs.
@@ -27,7 +27,7 @@ zeno = "0.3.3"
 # General categories and emoji properties of characters.
 unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category", "emoji"] }
 # Inflates the PNG images of emoji bitmap glyphs.
-miniz_oxide = "0.8"
+miniz_oxide = "0.9"
 memmap2 = "0.9"
 libc = "0.2"
 fontconfig = { version = "0.11", features = ["dlopen"] }
@@ -44,6 +44,8 @@ zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 async-channel = "2"
 futures-lite = { version = "2", default-features = false }
 unicode-segmentation = "1"
+# `Serialize` and `Deserialize` for dates and times, behind the `serde` feature.
+serde = { version = "1", default-features = false }
 # Word boundaries of scripts written without spaces (Thai, Lao, Khmer, Myanmar).
 icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
 unicode-bidi = "0.3"
@@ -54,7 +56,7 @@ fluent-bundle = "0.16"
 fluent-syntax = "0.12"
 fluent-langneg = "0.13"
 unic-langid = "0.9"
-softbuffer = "0.4"
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 ndk = { version = "0.9", default-features = false }
 zune-jpeg = { version = "0.5", default-features = false, features = ["std", "neon", "x86"] }
 image-webp = "0.2"
@@ -62,9 +64,14 @@ accesskit = "0.25"
 accesskit_winit = "0.34"
 accesskit_consumer = "0.39"
 x11rb = { version = "0.13", default-features = false }
+# An XIM client over x11rb 0.13; upstream `xim` moved to x11rb 0.14.
+zed-xim = { version = "0.4.0-zed", default-features = false, features = ["x11rb-client"] }
+# Decodes X11 COMPOUND_TEXT encodings (GB2312, JIS X 0208, KS X 1001, extended segments) safely;
+# already in the Linux dependency tree through `zed-xim` / `xim-ctext`.
+encoding_rs = "0.8"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", default-features = false, features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "unstable", "staging"] }
 jni = "0.22"
 objc2 = "0.6"
 # Objective-C blocks, for completion handlers.
@@ -114,3 +121,57 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Platform glue, segmentation tables and font parsing are off the frame path: optimize for size.
+[profile.release.package.winit]
+opt-level = "s"
+[profile.release.package.accesskit]
+opt-level = "s"
+[profile.release.package.accesskit_macos]
+opt-level = "s"
+[profile.release.package.accesskit_winit]
+opt-level = "s"
+[profile.release.package.accesskit_consumer]
+opt-level = "s"
+[profile.release.package.objc2]
+opt-level = "s"
+[profile.release.package.objc2-app-kit]
+opt-level = "s"
+[profile.release.package.objc2-foundation]
+opt-level = "s"
+[profile.release.package.objc2-core-foundation]
+opt-level = "s"
+[profile.release.package.objc2-core-graphics]
+opt-level = "s"
+[profile.release.package.objc2-core-text]
+opt-level = "s"
+[profile.release.package.objc2-io-surface]
+opt-level = "s"
+[profile.release.package.objc2-quartz-core]
+opt-level = "s"
+[profile.release.package.core-graphics]
+opt-level = "s"
+[profile.release.package.core-foundation]
+opt-level = "s"
+[profile.release.package.icu_segmenter]
+opt-level = "s"
+[profile.release.package.icu_segmenter_data]
+opt-level = "s"
+[profile.release.package.icu_locale_fallback_data]
+opt-level = "s"
+[profile.release.package.icu_provider]
+opt-level = "s"
+[profile.release.package.icu_collections]
+opt-level = "s"
+[profile.release.package.tracing]
+opt-level = "s"
+[profile.release.package.tracing-core]
+opt-level = "s"
+[profile.release.package.hashbrown]
+opt-level = "s"
+[profile.release.package.harfrust]
+opt-level = "s"
+[profile.release.package.read-fonts]
+opt-level = "s"
+[profile.release.package.font-types]
+opt-level = "s"

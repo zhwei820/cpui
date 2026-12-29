@@ -10,6 +10,7 @@ use super::{IconName, IconSource, Tone, Ui};
 use crate::action::{Action, ActionKey};
 use crate::id::Id;
 use crate::input::{Key, KeySet};
+use crate::motion::MotionEffect;
 use crate::platform::Instant;
 use crate::style::{Edges, Style};
 use cpui_render::Rect;
@@ -180,6 +181,23 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn set_toast_position(&mut self, position: ToastPosition) {
         self.ctx.toast_position = position;
+    }
+
+    /// Sets the width of toasts in logical pixels.
+    ///
+    /// By default 360, more with larger text, or the window's width when it is narrow. A set
+    /// width also applies to narrow windows. Toasts stay inside the window either way.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.set_toast_width(240);
+    /// ui.toast("Saved");
+    /// # });
+    /// ```
+    pub fn set_toast_width(&mut self, width: impl crate::style::Length) {
+        self.ctx.toast_width = Some(width.px().max(0.0));
     }
 
     /// Keeps toasts clear of bars the app draws along the edges of the window: each of `insets`
@@ -405,6 +423,8 @@ impl Drop for Toast<'_, '_> {
         } else {
             DURATION
         }));
+        // One too long for the clock never ends.
+        let duration = duration.filter(|&d| now.checked_add(d).is_some());
         let index = match ctx.toasts.iter().position(|t| t.id == id) {
             Some(i) => i,
             None => {
@@ -426,7 +446,7 @@ impl Drop for Toast<'_, '_> {
                     shows: true,
                     leads: true,
                 });
-                ctx.animate(id, 0, 0.0);
+                ctx.animate_slower_effect(id, 0, 0.0, 1.0, MotionEffect::Popup);
                 ctx.toasts.len() - 1
             }
         };
@@ -543,11 +563,12 @@ impl Ui<'_> {
             (window - padding.left - padding.right).max(0.0),
             (height - padding.top - padding.bottom).max(0.0),
         );
-        let width = if narrow {
-            inner.0
-        } else {
-            t.wider(WIDTH).min(inner.0)
-        };
+        let width = match self.ctx.toast_width {
+            Some(width) => width,
+            None if narrow => inner.0,
+            None => t.wider(WIDTH),
+        }
+        .min(inner.0);
         use ToastPosition::*;
         let left = match position {
             TopLeft | BottomLeft => 0.0,
@@ -581,7 +602,8 @@ impl Ui<'_> {
             for entry in &mut entries {
                 let show = !entry.closing && entry.shows;
                 let target = if show { 1.0 } else { 0.0 };
-                let shown = ui.ctx.animate_slower(entry.id, 0, target, REVEAL);
+                let shown =
+                    ui.ctx.animate_slower_effect(entry.id, 0, target, REVEAL, MotionEffect::Popup);
                 entry.opacity = shown;
                 if shown <= 0.0 && !show {
                     continue;
@@ -592,13 +614,27 @@ impl Ui<'_> {
                     true => entry.place,
                     false => (-ENTER, 0.0, entry.place.2),
                 };
-                let offset = ui.ctx.animate_length(entry.id, 1, offset, REVEAL);
-                let inset = ui.ctx.animate_length(entry.id, 3, inset, REVEAL);
+                let offset =
+                    ui.ctx.animate_length_effect(entry.id, 1, offset, REVEAL, MotionEffect::Popup);
+                let inset =
+                    ui.ctx.animate_length_effect(entry.id, 3, inset, REVEAL, MotionEffect::Popup);
                 let height = match measured {
-                    true => ui.ctx.animate_length(entry.id, 2, height, REVEAL),
+                    true => ui.ctx.animate_length_effect(
+                        entry.id,
+                        2,
+                        height,
+                        REVEAL,
+                        MotionEffect::Popup,
+                    ),
                     false => 0.0,
                 };
-                let content = ui.ctx.animate_slower(entry.id, 4, f32::from(entry.leads), REVEAL);
+                let content = ui.ctx.animate_slower_effect(
+                    entry.id,
+                    4,
+                    f32::from(entry.leads),
+                    REVEAL,
+                    MotionEffect::Popup,
+                );
                 let y = match position.top() {
                     true => offset,
                     false => inner.1 - offset - height,
@@ -702,6 +738,9 @@ impl Ui<'_> {
             .focus_ring(&t, ring);
         let button = self.open(style, crate::element::Content::Box);
         self.interactive(id, button);
+        if leads && !entry.closing {
+            self.ctx.reveal_on_focus.push((id, node));
+        }
         let color = t.muted_foreground.mix(t.foreground, hover);
         self.icon_leaf(IconName::Close, 10.0, color);
         self.ctx.tree.close();

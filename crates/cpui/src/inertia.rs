@@ -180,6 +180,13 @@ impl Inertia {
         }
     }
 
+    /// Finishes a wheel or snap glide at once, returning where its area ends up.
+    pub(crate) fn finish_glide(&mut self) -> Option<(Id, f32)> {
+        let glide = self.glide.take()?;
+        self.notched = None;
+        Some((glide.id, glide.left() + glide.carried))
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.fling.is_some() || self.glide.is_some()
     }
@@ -191,6 +198,11 @@ impl Inertia {
     /// The scroll area a wheel glides, if one is.
     pub(crate) fn gliding(&self) -> Option<Id> {
         self.glide.map(|g| g.id)
+    }
+
+    /// The distance the glide of `id` has left to scroll, if it glides.
+    pub(crate) fn left_of(&self, id: Id) -> Option<f32> {
+        self.glide.filter(|g| g.id == id).map(|g| g.left())
     }
 
     /// The scroll area flinging and how far it will go, if one is and it was not aimed yet.

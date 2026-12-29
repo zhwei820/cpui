@@ -211,6 +211,38 @@ fn card(ui: &mut Ui<'_>, unread: u32) {
 }
 ```
 
+### Scaled and panned subtrees
+
+`.scale(factor)` and `.translate(x, y)` on a container zoom and pan its children around the
+container's content top-left corner, for widget-based canvases such as node editors or diagrams
+(to scale the whole interface including popups and menus, use `Options::zoom` or `Ui::set_zoom`).
+The container's own box, border and clip stay in its parent's coordinates while its children are
+laid out, drawn, hit-tested, focused and described to assistive technology at the transformed
+coordinates. Absolute and pinned children keep the distances from the container's box that they
+would have without a transform, and then move and scale with the rest. Pointer positions and response rectangles stay in window coordinates; divide their
+difference by `ui.subtree_scale()` to get local coordinates inside a custom widget or canvas. Text
+is rasterized at the scaled size, popups open at unscaled sizes in window coordinates anchored to
+the transformed trigger, and scroll areas and overlays ignore the methods on themselves (place a scaled
+container inside one, or a scroll area inside a scaled container).
+
+```rust
+use cpui::Ui;
+
+fn canvas(ui: &mut Ui<'_>, zoom: f32, pan: (f32, f32), gain: &mut f32) {
+    ui.stack()
+        .fill()
+        .overflow_hidden()
+        .scale(zoom)
+        .translate(pan.0, pan.1)
+        .children(|ui| {
+            ui.card().absolute().left(40).top(40).w(200).children(|ui| {
+                ui.heading("Oscillator");
+                ui.slider(gain, 0.0..=1.0);
+            });
+        });
+}
+```
+
 ## 4. Text
 
 Text wraps to the width of its container according to the Unicode line-breaking rules: CJK text
@@ -222,7 +254,7 @@ breaks their lines at word boundaries. It is off by default because its dictiona
 1.1 MB to the program. Without it, such text breaks between any two characters.
 
 ```toml
-cpui = { version = "0.2.1", features = ["word-break"] }
+cpui = { version = "0.4.3", features = ["word-break"] }
 ```
 
 - `ui.text(…).truncate()` keeps the text on one line and truncates it with "…" when it does not
@@ -235,6 +267,10 @@ cpui = { version = "0.2.1", features = ["word-break"] }
 - `ui.text(…).line_height(24)` makes each line 24 logical pixels tall, with the glyphs centered
   in it: one line is 24 tall, and three wrapped lines 72. Without it, a line is as tall as the
   font, and wrapped lines leave room between them. `rich_text` takes it too.
+- `ui.heading("PROJECT STATUS").letter_spacing(1)` adds one logical pixel between text units at a
+  text scale of 1. Negative values tighten the text; the default adds nothing. Spacing changes
+  measurement and wrapping, not just drawing, and leaves clusters and connected letters intact.
+  At each gap, the text tightens by at most half the narrower unit's advance.
 - `ui.text(…).tabular_nums(true)` gives digits one width, the font's tabular figures, so that
   numbers line up in a column and a timer keeps still as it counts. `rich_text`, its runs and
   containers take it too, and `false` keeps the font's own digits inside a container that sets it.
@@ -300,9 +336,11 @@ fn profile(ui: &mut Ui<'_>) {
 }
 ```
 
-`ui.grid_cols(n)` always has n equal-width columns, regardless of width. A child with
-`.col_span(k)` spans k columns, and moves to the next row when the current row has fewer columns
-left.
+`ui.grid_cols(n)` always has n columns, equal in width by default, regardless of width. A child
+with `.col_span(k)` spans k columns, and moves to the next row when the current row has fewer
+columns left. Use `.col_weights(&[1.0, 2.0, 1.0])` to give columns relative stretch factors, and
+`.row_weights(&[1.0, 2.0])` on a grid with a definite height (such as `.h(...)` or `.h_fill()`) to
+distribute vertical space across rows; omitted tracks and non-positive values default to `1.0`.
 
 ```rust
 use cpui::Ui;
@@ -328,6 +366,9 @@ determine its size along the scrolling direction, so set one of the following:
 
 Without any of these, it shrinks to its padding along the scrolling direction. A container with
 `.overflow_hidden()` is sized the same way along its direction: a column in height, a row in width.
+
+With `.flex_row().flex_wrap()` its children wrap into lines and it scrolls vertically through
+them: set its width, and `h(…)`, `h_fill()` or `max_h(…)` for its height.
 
 `.both_axes()` makes it scroll down and across at once, for a sheet or a diagram larger than it
 both ways: its content then sizes it in neither direction, so set its width and height.
@@ -366,15 +407,20 @@ keep a place in one with `ui.top_row(&list)` and go back with `ui.set_top_row`. 
 header, use `ui.table`; its body also builds only the visible rows. Columns wider than the table
 scroll across, the header with the rows, and Left and Right scroll them while the table has the
 keyboard; a column that fills keeps at least 40 logical pixels. In a scroll area that itself
-scrolls across, the table is as wide as its columns and the area scrolls. A scroll area or list inside
-another scrolls first: a gesture that reaches its edge stops there, and the next one moves the outer area. Scrolling inside a popup or dialog never
+scrolls across, the table is as wide as its columns and the area scrolls. A scroll area or list
+inside another scrolls first: a gesture that reaches its edge stops there, and the next one moves
+the outer area. On a trackpad, a continuous gesture keeps scrolling the area it began in when the
+pointer crosses a sibling scroll area and through the momentum after the fingers lift, until the
+next direct gesture; an area that closes or is covered drops the rest, while each mouse-wheel
+notch scrolls under the pointer. Scrolling inside a popup or dialog never
 moves the page under it. A mouse wheel scrolls by lines, as tall as macOS's own scroll views make
 them and elsewhere lines of the theme's body text, as many for a notch as the system sets, and
 glides on at an even pace while it keeps turning.
 
 To scroll from code, `ui.scroll_into_view(&response)` shows a widget without focusing it, and
 `ui.scroll_to_row(&list, row)` shows a row of a list, even one far from the view that is not built
-yet. Both scroll just enough and take effect in the same frame. `ui.scroll_offset(&area)` tells how
+yet. Both scroll just enough and take effect in the same frame; a list made with `scroll_smooth()`
+glides to the row instead, and jumps when motion or the scroll effect is off. `ui.scroll_offset(&area)` tells how
 far a scroll area, list, table or text input is scrolled, and `ui.set_scroll_offset(&area, offset)`
 scrolls it there, for example to open it where the user left off. `ui.scroll_metrics(&area)` adds
 how much of the content shows and how long it is: its `progress()` keeps a preview as far through
@@ -383,6 +429,9 @@ its content as the text beside it. For a table or an area scrolling both ways th
 input scrolls as an area does, by wheel, touch and its scrollbar, and back to the caret when it
 moves; with `no_wrap` it scrolls across too. Give it `h_fill()` or `h(240)` to set its height
 instead of rows.
+
+`ui.scroll_viewport(&area)` gives the clipped rectangle in window logical pixels, including
+padding that content can scroll through. A scroll container's `area.rect()` is its full layout box.
 
 A chat or a log reads from the newest line at the end. `.stick_to_end()` on a scroll area or a
 list keeps it at its end while it is there: lines added at the end stay in view, until the user
@@ -449,13 +498,17 @@ The rectangle usually comes from a widget's `Response::rect`. Tooltips, popovers
 and dialogs are built on overlays; in most cases, use `.tooltip(…)`, `ui.popover`,
 `ui.context_menu` and `ui.dialog` instead of `ui.overlay`.
 
+Use `ui.overlay_for(&response, place)` when the overlay follows a widget. It tracks that widget
+by ID, even if `place` uses a rectangle inset from `response.rect()`. `ui.overlay(place)` takes a
+standalone position; when given a rectangle, it can only infer a widget from an exact match.
+
 ```rust
 use cpui::{Place, Ui};
 
 fn hint(ui: &mut Ui<'_>, visible: bool) {
     let help = ui.button("Help").response();
     if visible {
-        let tip = ui.overlay(Place::Below(help.rect())).p(12).bg_surface();
+        let tip = ui.overlay_for(&help, Place::Below(help.rect())).p(12).bg_surface();
         tip.bordered().rounded_lg().children(|ui| {
             ui.text("Press F1 for the full help.");
         });
@@ -475,7 +528,8 @@ Containers also set their own appearance:
 | `.rounded_t_md()`, `.rounded_t(radius)`, and the same for `r`, `b`, `l`, `tl`, `tr`, `br` and `bl` | The corners of one side (top, right, bottom, left) or one corner, with the sizes above (`_sm`, `_md`, `_lg`, `_full`) or a radius: `.rounded_t_md()` for a tab, `.rounded_lg().rounded_bl(0)` for a speech bubble |
 | `.border(width, color)`, `.bordered()` | Border; `.bordered()` is 1 pixel wide in the theme's border color |
 | `.border_dashed()`, `.border_dotted()`, `.border_solid()` | Draws the border in dashes or round dots, spaced evenly around the edges, for example around a drop zone, or as one line again |
-| `.shadow(blur, offset, color)`, `.shadow_sm()`, `.shadow_md()`, `.shadow_lg()` | Shadow; the named sizes use the theme's shadow color |
+| `.shadow(blur, offset, color)`, `.shadow_sm()`, `.shadow_md()`, `.shadow_lg()` | Outer shadow with a vertical offset; named sizes use the theme's shadow color |
+| `.box_shadow(BoxShadow::new(blur, color).offset(x, y).spread(distance))` | One outer shadow, replacing any already set. Positive `x` moves it right, positive `y` down; positive `spread` grows the shape before blur, and negative `spread` shrinks it. The shadow does not affect layout, hit testing or scroll size. |
 | `.ring(width, color)` | A ring outside the border, used as a focus ring |
 | `.opacity(0–1)` | Opacity of the container and everything inside it |
 | `.overflow_hidden()` | Clips children that extend beyond the container's bounds, following its corner radius when rounded. Along its direction, it is then sized like a [scroll container](#6-scrolling) |
@@ -487,7 +541,7 @@ Containers also set their own appearance:
 
 A container can change its appearance while the pointer is over it, while it is pressed, or
 while a control inside it has keyboard focus. The closure can change the background, border,
-radius, shadow, ring and opacity. The change transitions over the theme's motion duration. Call
+radius, shadow, ring and opacity. The change transitions over the theme's motion duration unless control feedback motion is off. Call
 these methods after all other style methods. The pointer over a widget inside the container
 counts as over the container. A touch does not hover: a finger resting on the container, or a
 tap, shows its pressed look.
@@ -621,6 +675,35 @@ fn editor(ui: &mut Ui<'_>, sidebar: &mut f32, inspector: &mut f32) {
         });
 }
 ```
+
+A panel the user moves, such as the layers of an editor or the inspector of a tool, is a
+`ui.floating_panel`. It takes where it is, from the top left of the window, as a `&mut (f32, f32)`
+and updates it while its title bar is dragged. `.resizable(size)` lets the edges and corners resize
+it too, and keeps the width and height in a `&mut (f32, f32)`. The app keeps both, so it can save
+them with its settings. A panel is shown for as long as it is declared; `.closable()` adds a close
+button, and `closed()` on the response tells when it was pressed. It takes no space, stays inside
+the window and blocks nothing, unlike a dialog.
+
+```rust
+use cpui::Ui;
+
+fn layers(ui: &mut Ui<'_>, open: &mut bool, at: &mut (f32, f32), size: &mut (f32, f32)) {
+    if !*open {
+        return;
+    }
+    let panel = ui.floating_panel(at).title("Layers").closable().resizable(size);
+    let (_, response) = panel.children_with_response(|ui| {
+        ui.checkbox(&mut true, "Background");
+        ui.checkbox(&mut false, "Guides");
+    });
+    *open = !response.closed();
+}
+```
+
+The title bar takes the focus; the arrow keys move the panel from there, and with Shift they resize
+a resizable one. A panel is in front of those declared before it. To bring the one that is
+pressed to the front, declare each under `ui.key` and move the one whose response says `pressed()`
+to the end of the list.
 
 ## 10. Troubleshooting
 

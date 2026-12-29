@@ -3,7 +3,7 @@
 
 #![allow(unsafe_code)]
 
-use super::{Falloff, lerp, lerp_alpha, mix, mix_alpha};
+use super::{Falloff, div255, lerp, lerp_alpha, mix, mix_alpha, mix_channels};
 
 /// Defines a span function in both builds.
 macro_rules! wide {
@@ -134,6 +134,72 @@ wide! {
     fn lerp_onto_alpha(row: &mut [u32], top: &[u32], a: u32) {
         for (p, &t) in row.iter_mut().zip(top) {
             *p = lerp_alpha(*p, t, a);
+        }
+    }
+}
+
+wide! {
+    /// [`mix`]es `color` into `row` by each pixel's 8-bit `mask` coverage.
+    fn mix_mask(row: &mut [u32], mask: &[u8], color: u32) {
+        for (p, &m) in row.iter_mut().zip(mask) {
+            *p = mix(*p, color, u32::from(m));
+        }
+    }
+}
+
+wide! {
+    /// [`mix_alpha`]s `color` into `row` by each pixel's 8-bit `mask` coverage.
+    fn mix_mask_alpha(row: &mut [u32], mask: &[u8], color: u32) {
+        for (p, &m) in row.iter_mut().zip(mask) {
+            *p = mix_alpha(*p, color, u32::from(m));
+        }
+    }
+}
+
+wide! {
+    /// [`mix`]es `color` into `row` by each pixel's 8-bit `mask` coverage scaled by `opacity`.
+    fn mix_mask_opacity(row: &mut [u32], mask: &[u8], color: u32, opacity: u32) {
+        for (p, &m) in row.iter_mut().zip(mask) {
+            *p = mix(*p, color, div255(opacity * u32::from(m)));
+        }
+    }
+}
+
+wide! {
+    /// [`mix_alpha`]s `color` into `row` by each pixel's 8-bit `mask` coverage scaled by `opacity`.
+    fn mix_mask_opacity_alpha(row: &mut [u32], mask: &[u8], color: u32, opacity: u32) {
+        for (p, &m) in row.iter_mut().zip(mask) {
+            *p = mix_alpha(*p, color, div255(opacity * u32::from(m)));
+        }
+    }
+}
+
+wide! {
+    /// [`mix_channels`] of `color` into `row` by each pixel's 8-bit red, green and blue `mask`
+    /// coverage scaled by `opacity`.
+    fn mix_subpixel(row: &mut [u32], mask: &[[u8; 3]], color: u32, opacity: u32) {
+        for (p, rgb) in row.iter_mut().zip(mask) {
+            *p = mix_channels(*p, color, rgb.map(|m| div255(opacity * u32::from(m))));
+        }
+    }
+}
+
+wide! {
+    /// [`mix`]es the non-premultiplied RGBA `pixels` into `row` at `opacity`.
+    fn mix_rgba(row: &mut [u32], pixels: &[[u8; 4]], opacity: u32) {
+        for (p, &[r, g, b, a]) in row.iter_mut().zip(pixels) {
+            let color = u32::from_le_bytes([b, g, r, a]);
+            *p = mix(*p, color, div255(u32::from(a) * opacity));
+        }
+    }
+}
+
+wide! {
+    /// [`mix_alpha`]s the non-premultiplied RGBA `pixels` into `row` at `opacity`.
+    fn mix_rgba_alpha(row: &mut [u32], pixels: &[[u8; 4]], opacity: u32) {
+        for (p, &[r, g, b, a]) in row.iter_mut().zip(pixels) {
+            let color = u32::from_le_bytes([b, g, r, a]);
+            *p = mix_alpha(*p, color, div255(u32::from(a) * opacity));
         }
     }
 }

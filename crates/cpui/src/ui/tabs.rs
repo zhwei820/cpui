@@ -7,7 +7,7 @@ use crate::context::scroll_px;
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::{Key, KeySet, Shortcut};
-use crate::style::Style;
+use crate::style::{Length, Style};
 use crate::theme::Theme;
 
 /// A tab bar, declared with [`Ui::tabs`].
@@ -27,6 +27,8 @@ pub struct Tabs<'v, V, T> {
     line: bool,
     off: (u32, u32),
     closed: Option<&'v mut Option<V>>,
+    icons: &'v [IconName],
+    min_width: f32,
 }
 
 impl<'a> Ui<'a> {
@@ -64,6 +66,8 @@ impl<'a> Ui<'a> {
             line: false,
             off: (0, 0),
             closed: None,
+            icons: &[],
+            min_width: 0.0,
         };
         Element::new(self, tabs)
     }
@@ -115,6 +119,41 @@ impl<'v, V: PartialEq + Clone, T: Display> Element<'_, '_, Tabs<'v, V, T>> {
         self.with(|t| t.off = off)
     }
 
+    /// Icons before the names, in the order of the tabs. Tabs past the last icon show their
+    /// names alone.
+    ///
+    /// An icon takes the color of its text. Screen readers hear the name only.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # use cpui::IconName;
+    /// # let mut view = 0;
+    /// let tabs = [(0, "Files"), (1, "Search")];
+    /// ui.tabs(&mut view, &tabs)
+    ///     .icons(&[IconName::Folder, IconName::Search]);
+    /// # });
+    /// ```
+    pub fn icons(self, icons: &'v [IconName]) -> Self {
+        self.with(|t| t.icons = icons)
+    }
+
+    /// Makes every tab at least this wide, with its name in the middle.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # let mut tab = 0;
+    /// ui.tabs(&mut tab, &[(0, "Code"), (1, "Issues")]).tab_min_w(120);
+    /// # });
+    /// ```
+    pub fn tab_min_w(self, width: impl Length) -> Self {
+        let width = width.px().max(0.0);
+        self.with(|t| t.min_width = width)
+    }
+
     /// The line variant, suited to page headers: no background, a line under the selected tab.
     ///
     /// The default is a raised card.
@@ -141,6 +180,8 @@ impl<V: PartialEq + Clone, T: Display> Widget for Tabs<'_, V, T> {
             line,
             off,
             closed,
+            icons,
+            min_width,
         } = self;
         let id = ui.next_id(Kind::Tabs);
         let disabled = ui.disabled;
@@ -171,7 +212,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Tabs<'_, V, T> {
             response.changed |= changed;
         }
         let mut closing = None;
-        if focused && closes && ui.ctx.input.keys.iter().any(|k| CLOSE_KEYS.contains(k)) {
+        if focused && closes && ui.ctx.input.widget_keys().iter().any(|k| CLOSE_KEYS.contains(k)) {
             closing = current;
         }
         // The tabs lie over one mark, which slides to the selected tab.
@@ -186,9 +227,12 @@ impl<V: PartialEq + Clone, T: Display> Widget for Tabs<'_, V, T> {
         let strip = id.with("strip");
         let selected =
             current.map(|i| ui.nested(id.with(("key", i)), |ui| ui.peek_id(Kind::Button)));
-        ui.show_tab(strip, id, selected, pad);
+        // The bar's place under an id of its own, which a disabled bar has too.
+        let bar = id.with("bar");
+        ui.show_tab(strip, bar, selected, pad);
         let state = ui.scroll_state(strip, false);
         let node = ui.open(style, Content::Box);
+        ui.widget(bar, node, true);
         ui.interactive(id, node);
         // The tabs scroll across inside the bar where they do not fit, and are clipped only
         // then, so that the selected one's shadow is otherwise whole. A column, so that clipping
@@ -199,7 +243,8 @@ impl<V: PartialEq + Clone, T: Display> Widget for Tabs<'_, V, T> {
             ..view.rounded(if line { t.radius_sm } else { t.radius })
         };
         let view = ui.open(view, Content::Box);
-        ui.ctx.tree.nodes[view as usize].scroll = (scroll_px(state.offset, ui.ctx.scale), 0);
+        let scale = ui.effective_scale();
+        ui.ctx.tree.nodes[view as usize].scroll = (scroll_px(state.offset, scale), 0);
         ui.ctx.scrollers.push((strip, view, true));
         ui.pan(view);
         let mut chosen = None;
@@ -227,12 +272,20 @@ impl<V: PartialEq + Clone, T: Display> Widget for Tabs<'_, V, T> {
             for (i, (_, label)) in tabs.iter().enumerate() {
                 let text = ui.push_text(label);
                 let look = (Some(i) == current, line, slides);
+                let icon = icons.get(i).copied();
                 let (outer, locked) = (ui.disabled, ui.is_off(off, i));
                 ui.disabled |= locked;
                 // Dimmed on its own only where the whole list is not.
                 let closable = closes && !locked;
-                let (tab, close) =
-                    ui.key(i, |ui| tab(ui, text, look, (locked && !outer, closable)));
+                let (tab, close) = ui.key(i, |ui| {
+                    tab(
+                        ui,
+                        (icon, text),
+                        look,
+                        (locked && !outer, closable),
+                        min_width,
+                    )
+                });
                 if tab.clicked {
                     chosen = Some(i);
                 }
@@ -272,6 +325,7 @@ const LINE: f32 = 2.0;
 /// The button closing a tab, and the space between the tab's name and it.
 const CLOSE: f32 = 18.0;
 const CLOSE_GAP: f32 = 3.0;
+const ICON_GAP: f32 = 6.0;
 /// The keys closing the selected tab: the key that deletes is Backspace on Apple keyboards.
 const CLOSE_KEYS: &[Key] = if cfg!(any(target_os = "macos", target_os = "ios")) {
     &[Key::Delete, Key::Backspace]
@@ -280,20 +334,37 @@ const CLOSE_KEYS: &[Key] = if cfg!(any(target_os = "macos", target_os = "ios")) 
 };
 
 impl Ui<'_> {
-    /// Scrolls the tab bar `list` to show the tab `selected` once the selection moves or the
-    /// bar's width does. Scrolled elsewhere by the user since, it stays.
+    /// Scrolls the tab bar `list` to show the tab `selected` once the selection moves, or the
+    /// tab's place or width or the bar's width change. Scrolled elsewhere by the user since, it
+    /// stays.
     fn show_tab(&mut self, strip: Id, list: Id, selected: Option<Id>, pad: f32) {
         let Some(tab) = selected else {
             return;
         };
-        let (Some(bar), Some(rect)) = (self.ctx.full_rect_of(list), self.ctx.full_rect_of(tab))
-        else {
+        let (Some(bar), Some(rect), Some(row)) = (
+            self.ctx.local_rect_of(list),
+            self.ctx.local_rect_of(tab),
+            self.ctx.local_rect_of(strip),
+        ) else {
             // Not laid out yet: the next pass shows it.
             self.ctx.relayout = true;
             return;
         };
-        let seen = Some((tab, bar.w.to_bits()));
-        if self.local((list, "shown"), || None::<(Id, u32)>) == seen {
+        // The tab's place within the scrolled row, which scrolling does not change.
+        let seen = (tab, [rect.x - row.x, rect.w, bar.w]);
+        let same = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
+        let shown = self.local_mut(
+            (list, "shown"),
+            || None,
+            |shown: &mut Option<(Id, [f32; 3])>| {
+                let known = shown.is_some_and(|(id, at)| id == seen.0 && same(&at, &seen.1));
+                if !known {
+                    *shown = Some(seen);
+                }
+                known
+            },
+        );
+        if shown {
             return;
         }
         let (left, right) = (bar.x + pad, bar.right() - pad);
@@ -301,7 +372,6 @@ impl Ui<'_> {
         if let Some(state) = self.ctx.scroll.get_mut(&strip) {
             state.offset = (state.offset + by).max(0.0);
         }
-        self.local_mut((list, "shown"), || None, |shown| *shown = seen);
     }
 }
 
@@ -315,7 +385,7 @@ pub(super) fn slide(
     pad: f32,
     inset: f32,
 ) -> Option<(f32, f32, f32)> {
-    let (outer, rect) = (ui.ctx.full_rect_of(list)?, ui.ctx.full_rect_of(item)?);
+    let (outer, rect) = (ui.ctx.local_rect_of(list)?, ui.ctx.local_rect_of(item)?);
     if rect.w <= 0.0 {
         return None;
     }
@@ -335,9 +405,10 @@ pub(super) fn card(t: &Theme) -> Style {
 /// response and whether the button was clicked.
 fn tab(
     ui: &mut Ui<'_>,
-    text: Range<u32>,
+    (icon, text): (Option<IconName>, Range<u32>),
     (active, line, slides): (bool, bool, bool),
     (dim, closable): (bool, bool),
+    min_width: f32,
 ) -> (Response, bool) {
     let id = ui.next_id(Kind::Button);
     let disabled = ui.disabled;
@@ -356,13 +427,20 @@ fn tab(
         }
     }
     let style = if closable { style.pr(5) } else { style };
-    let node = ui.open(style.dimmed(&t, dim), Content::Box);
+    let node = ui.open(style.min_w(min_width).dimmed(&t, dim), Content::Box);
     // A disabled tab keeps its place for the bar to show it, and takes no pointer.
     ui.widget(id, node, disabled);
     let mut pressed = false;
     let color = t.muted_foreground.mix(t.foreground, hover).mix(t.foreground, on);
     let mut label = |ui: &mut Ui<'_>| {
+        if let Some(icon) = icon {
+            ui.open(Style::row().gap(ICON_GAP), Content::Box);
+            ui.icon_leaf(icon, t.font_size + 2.0, color);
+        }
         ui.text_leaf_range(text.clone(), t.font_size, color, false);
+        if icon.is_some() {
+            ui.ctx.tree.close();
+        }
         if closable {
             pressed = close_button(ui, id.with("close"));
         }

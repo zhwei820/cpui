@@ -1,7 +1,8 @@
 //! Selecting and copying labels, and double-click word selection in inputs.
 
-use crate::common::Driver;
+use crate::common::window;
 use cpui::{App, Key, Rect, Style, Ui};
+use cpui_test::Harness;
 
 struct Page {
     name: String,
@@ -18,72 +19,121 @@ impl App for Page {
     }
 }
 
-fn page() -> Driver<Page> {
-    Driver::new(Page {
+fn page() -> Harness<Page> {
+    window(Page {
         name: "alpha beta".into(),
         input: Rect::new(0.0, 0.0, 0.0, 0.0),
     })
 }
 
-fn press(d: &mut Driver<Page>, at: (f32, f32)) {
-    d.ctx.input.pointer = Some(at);
-    (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
-    d.frame();
+fn press(harness: &mut Harness<Page>, at: (f32, f32)) {
+    harness.press_at(at);
 }
 
-fn release(d: &mut Driver<Page>) {
-    (d.ctx.input.released, d.ctx.input.down) = (true, false);
-    d.frame();
-}
-
-fn copied(d: &mut Driver<Page>) -> Option<String> {
-    d.ctx.input.keys.push(Key::Copy);
-    d.frame().clipboard
+fn copied(harness: &mut Harness<Page>) -> Option<String> {
+    harness.key(Key::Copy).clipboard
 }
 
 #[test]
 fn dragging_across_a_selectable_label_selects_its_text() {
-    let mut d = page();
-    press(&mut d, (20.0, 28.0));
-    d.ctx.input.pointer = Some((370.0, 28.0));
-    d.frame();
-    release(&mut d);
-    assert_eq!(copied(&mut d).as_deref(), Some("hello world 你好"));
-    press(&mut d, (200.0, 250.0));
-    release(&mut d);
-    assert_eq!(copied(&mut d), None);
+    let mut harness = page();
+    press(&mut harness, (20.0, 28.0));
+    harness.move_to((370.0, 28.0));
+    harness.release();
+    assert_eq!(copied(&mut harness).as_deref(), Some("hello world 你好"));
+    press(&mut harness, (200.0, 250.0));
+    harness.release();
+    assert_eq!(copied(&mut harness), None);
 }
 
 #[test]
-fn double_click_selects_a_word_and_triple_click_everything() {
-    let mut d = page();
-    for _ in 0..2 {
-        press(&mut d, (30.0, 28.0));
-        release(&mut d);
+fn tracked_labels_wrap_and_copy_from_the_visible_line() {
+    use cpui::{Align, Font};
+    use cpui_test::Role;
+
+    const TEXT: &str = "AA AA";
+    const SPACING: f32 = 14.0;
+    #[derive(Default)]
+    struct Label {
+        spacing: f32,
+        clamp: Option<u32>,
+        first_edge: f32,
     }
-    assert_eq!(copied(&mut d).as_deref(), Some("hello"));
-    press(&mut d, (30.0, 28.0));
-    release(&mut d);
-    assert_eq!(copied(&mut d).as_deref(), Some("hello world 你好"));
+    impl App for Label {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let font = Font::ui(18.0);
+            let fonts = ui.font_system();
+            let pair = fonts.measure(font, "AA") + SPACING;
+            let ellipsis = fonts.measure(font, "…");
+            let width = if self.clamp.is_some() {
+                (pair + ellipsis).ceil() + 2.0
+            } else {
+                // Both words would fit if the gap between the break units were dropped.
+                fonts.measure(font, TEXT) + 3.5 * SPACING
+            };
+            self.first_edge = (width - ellipsis) / 2.0;
+            let label = ui
+                .text(TEXT)
+                .text_size(18)
+                .letter_spacing(self.spacing)
+                .line_height(24)
+                .text_align(Align::Center)
+                .w(width)
+                .selectable();
+            if let Some(lines) = self.clamp {
+                label.line_clamp(lines);
+            }
+        }
+    }
+
+    let mut harness = window(Label::default());
+    let rect = |h: &Harness<Label>| h.get(Role::Label, TEXT).rect();
+    assert_eq!(rect(&harness).h, 24.0);
+    harness.app.spacing = SPACING;
+    harness.frame();
+    assert_eq!(rect(&harness).h, 48.0, "spacing wraps the second word");
+    harness.app.clamp = Some(1);
+    harness.frame();
+    let r = rect(&harness);
+    assert_eq!(r.h, 24.0);
+    // Begin at the first caret boundary and drag past the visible end, over the ellipsis.
+    harness.press_at((r.x + harness.app.first_edge, r.y + 12.0));
+    harness.move_to((r.right() - 1.0, r.y + 12.0));
+    harness.release();
+    assert_eq!(harness.key(Key::Copy).clipboard.as_deref(), Some("A"));
+}
+#[test]
+fn double_click_selects_a_word_and_triple_click_everything() {
+    let mut harness = page();
+    for _ in 0..2 {
+        press(&mut harness, (30.0, 28.0));
+        harness.release();
+    }
+    assert_eq!(copied(&mut harness).as_deref(), Some("hello"));
+    press(&mut harness, (30.0, 28.0));
+    harness.release();
+    assert_eq!(copied(&mut harness).as_deref(), Some("hello world 你好"));
 }
 
 #[test]
 fn plain_labels_are_not_selectable() {
-    let mut d = page();
-    press(&mut d, (20.0, 55.0));
-    d.ctx.input.pointer = Some((200.0, 55.0));
-    d.frame();
-    release(&mut d);
-    assert_eq!(copied(&mut d), None);
+    let mut harness = page();
+    press(&mut harness, (20.0, 55.0));
+    harness.move_to((200.0, 55.0));
+    harness.release();
+    assert_eq!(copied(&mut harness), None);
 }
 
 #[test]
 fn double_click_in_a_text_input_keeps_the_whole_word() {
-    let mut d = page();
-    let at = (d.app.input.x + 16.0, d.app.input.y + d.app.input.h / 2.0);
+    let mut harness = page();
+    let at = (
+        harness.app.input.x + 16.0,
+        harness.app.input.y + harness.app.input.h / 2.0,
+    );
     for _ in 0..2 {
-        press(&mut d, at);
-        release(&mut d);
+        press(&mut harness, at);
+        harness.release();
     }
-    assert_eq!(copied(&mut d).as_deref(), Some("alpha"));
+    assert_eq!(copied(&mut harness).as_deref(), Some("alpha"));
 }

@@ -2,6 +2,7 @@
 
 use cpui_render::Color;
 
+use crate::motion::{MotionEffect, MotionEffects};
 use crate::style::Length;
 
 /// Design tokens.
@@ -46,6 +47,8 @@ pub struct Theme {
     pub accent_active: Color,
     /// Text on accent.
     pub accent_foreground: Color,
+    /// The switch thumb when off (white by default). On, it uses [`Theme::accent_foreground`].
+    pub switch_thumb_off: Color,
     /// Neutral buttons and badges.
     pub secondary: Color,
     /// Text on [`Theme::secondary`].
@@ -109,8 +112,11 @@ pub struct Theme {
     pub row_height: f32,
     /// Base unit of spacing.
     pub spacing: f32,
-    /// Transition seconds; 0 disables.
+    /// Transition seconds; 0 disables all motion. Individual effects can be turned off with
+    /// [`Theme::with_motion_effect`].
     pub motion: f32,
+    /// Which built-in motion effects play when [`Theme::motion`] is not 0.
+    pub motion_effects: MotionEffects,
     /// Disabled opacity (0–1).
     pub disabled_opacity: f32,
 }
@@ -133,7 +139,7 @@ impl Theme {
             foreground: Color::hex(0x18181b),
             surface: Color::hex(0xffffff),
             muted: Color::hex(0xf4f4f5),
-            muted_foreground: Color::hex(0x71717a),
+            muted_foreground: Color::hex(0x6d6d76),
             border: Color::hex(0xe4e4e7),
             border_strong: Color::hex(0xc4c4cc),
             accent: Color::hex(0x2563eb),
@@ -147,9 +153,9 @@ impl Theme {
             danger_active: Color::hex(0x991b1b),
             danger_foreground: Color::hex(0xffffff),
             success: Color::hex(0x16a34a),
-            success_foreground: Color::hex(0xffffff),
+            success_foreground: Color::hex(0x052e16),
             warning: Color::hex(0xd97706),
-            warning_foreground: Color::hex(0xffffff),
+            warning_foreground: Color::hex(0x451a03),
             ring: Color::hex(0x2563eb).alpha(0.28),
             shadow: Color::hex(0x000000).alpha(0.07),
             scrim: Color::hex(0x000000).alpha(0.32),
@@ -182,13 +188,13 @@ impl Theme {
             accent: Color::hex(0x3b82f6),
             accent_hover: Color::hex(0x5b95f7),
             accent_active: Color::hex(0x2563eb),
-            accent_foreground: Color::hex(0xffffff),
+            accent_foreground: Color::hex(0x000000),
             secondary: Color::hex(0x333337),
             secondary_foreground: Color::hex(0xf4f4f5),
             danger: Color::hex(0xef4444),
             danger_hover: Color::hex(0xf26363),
             danger_active: Color::hex(0xdc2626),
-            danger_foreground: Color::hex(0xffffff),
+            danger_foreground: Color::hex(0x000000),
             success: Color::hex(0x22c55e),
             success_foreground: Color::hex(0x052e16),
             warning: Color::hex(0xf59e0b),
@@ -219,6 +225,7 @@ impl Theme {
             accent_hover: none,
             accent_active: none,
             accent_foreground: none,
+            switch_thumb_off: Color::hex(0xffffff),
             secondary: none,
             secondary_foreground: none,
             danger: none,
@@ -249,6 +256,7 @@ impl Theme {
             row_height: 28.0,
             spacing: 8.0,
             motion: 0.12,
+            motion_effects: MotionEffects::all(),
             disabled_opacity: 0.5,
         }
     }
@@ -269,6 +277,75 @@ impl Theme {
     /// ```
     pub fn is_dark(&self) -> bool {
         luminance(self.background) < 0.5
+    }
+
+    /// Whether the built-in motion `effect` plays: false when [`motion`](Self::motion) is 0 or
+    /// the effect is turned off. Custom controls can follow it to match the built-in ones.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{MotionEffect, Theme};
+    ///
+    /// let theme = Theme::light().with_motion_effect(MotionEffect::Scroll, false);
+    /// assert!(!theme.motion_enabled(MotionEffect::Scroll));
+    /// assert!(theme.motion_enabled(MotionEffect::Feedback));
+    /// assert!(!Theme { motion: 0.0, ..theme }.motion_enabled(MotionEffect::Feedback));
+    /// ```
+    pub fn motion_enabled(&self, effect: MotionEffect) -> bool {
+        self.motion > 0.0 && self.motion_effects.enabled(effect)
+    }
+
+    /// Turns the built-in motion `effect` on or off, keeping the others. The theme's
+    /// [`motion`](Self::motion) duration still turns all of them off when it is 0; setting it back
+    /// restores these preferences.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{MotionEffect, Theme};
+    ///
+    /// let theme = Theme::light().with_motion_effect(MotionEffect::Scroll, false);
+    /// assert!(!theme.motion_enabled(MotionEffect::Scroll));
+    /// assert!(theme.motion_enabled(MotionEffect::Feedback));
+    /// ```
+    #[must_use]
+    pub fn with_motion_effect(self, effect: MotionEffect, on: bool) -> Theme {
+        let mut motion_effects = self.motion_effects;
+        match effect {
+            MotionEffect::Scroll => motion_effects.scroll = on,
+            MotionEffect::Reorder => motion_effects.reorder = on,
+            MotionEffect::Popup => motion_effects.popup = on,
+            MotionEffect::Feedback => motion_effects.feedback = on,
+        }
+        Theme {
+            motion_effects,
+            ..self
+        }
+    }
+
+    /// Sets which built-in motion effects play. The theme's [`motion`](Self::motion) duration
+    /// still turns all of them off when it is 0.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{MotionEffect, MotionEffects, Theme};
+    ///
+    /// let effects = MotionEffects {
+    ///     scroll: false,
+    ///     ..MotionEffects::all()
+    /// };
+    /// let theme = Theme::light().with_motion_effects(effects);
+    /// assert!(!theme.motion_enabled(MotionEffect::Scroll));
+    /// assert!(theme.motion_enabled(MotionEffect::Reorder));
+    /// ```
+    #[must_use]
+    pub fn with_motion_effects(self, motion_effects: MotionEffects) -> Theme {
+        Theme {
+            motion_effects,
+            ..self
+        }
     }
 
     /// Sets the grays: backgrounds, text, borders and muted fills, from one of the Tailwind gray
@@ -356,6 +433,7 @@ impl Theme {
             accent_hover: mix(self.accent_hover, to.accent_hover),
             accent_active: mix(self.accent_active, to.accent_active),
             accent_foreground: mix(self.accent_foreground, to.accent_foreground),
+            switch_thumb_off: mix(self.switch_thumb_off, to.switch_thumb_off),
             secondary: mix(self.secondary, to.secondary),
             secondary_foreground: mix(self.secondary_foreground, to.secondary_foreground),
             danger: mix(self.danger, to.danger),
@@ -376,7 +454,8 @@ impl Theme {
         }
     }
 
-    /// Sets the accent and derives its state, ring, selection and black or white text colors.
+    /// Sets the accent and derives its states, ring and selection, and the color of text on it:
+    /// white or black, whichever reads better, so that it reaches the 4.5:1 contrast of WCAG.
     ///
     /// # Examples
     ///
@@ -385,7 +464,7 @@ impl Theme {
     ///
     /// let green = Theme::light().with_accent(Color::hex(0x16a34a));
     /// assert_eq!(green.accent, Color::hex(0x16a34a));
-    /// assert_eq!(green.accent_foreground, Color::hex(0xffffff));
+    /// assert_eq!(green.accent_foreground, Color::hex(0x000000));
     /// assert_ne!(green.accent_hover, green.accent);
     /// ```
     #[must_use]
@@ -396,10 +475,10 @@ impl Theme {
         } else {
             (accent.mix(black, 0.14), accent.mix(black, 0.28))
         };
-        let accent_foreground = if luminance(accent) > 0.6 {
-            black
-        } else {
+        let accent_foreground = if contrast(accent, white) >= contrast(accent, black) {
             white
+        } else {
+            black
         };
         Theme {
             accent,
@@ -519,20 +598,10 @@ impl Theme {
         if scale == 1.0 {
             return self;
         }
-        // Coarser than the scaled sizes, so that their rounding comes back out.
-        let (body, base) = (self.font_size, snap(self.font_size / scale, 64.0));
+        let (body, base) = (self.font_size, self.base_font_size());
         let size = |v: f32| match v <= body {
             true => snap(v / scale, 64.0),
             false => snap(v - (body - base), 64.0),
-        };
-        let more = taller_by(base, body);
-        // Scaled heights are even: take the even height that grows to them, as heights at 1 are.
-        let height = |h: f32| {
-            let below = ((h - more) / 2.0).floor() * 2.0;
-            [below, below + 2.0]
-                .into_iter()
-                .find(|&base| even(base + more) == h)
-                .unwrap_or(snap(h - more, 64.0))
         };
         Theme {
             font_size: base,
@@ -540,11 +609,28 @@ impl Theme {
             font_size_heading: size(self.font_size_heading),
             font_size_title: size(self.font_size_title),
             text_scale: 1.0,
-            ..self.with_heights(|h| match more == 0.0 {
-                true => h,
-                false => height(h),
-            })
+            ..self.with_heights(|h| self.base_height(h))
         }
+    }
+
+    /// The body text size at a text scale of 1. Coarser than the scaled sizes, so that their
+    /// rounding comes back out.
+    fn base_font_size(&self) -> f32 {
+        snap(self.font_size / self.text_scale, 64.0)
+    }
+
+    /// The control or row height at a text scale of 1 that grew to `height`.
+    fn base_height(&self, height: f32) -> f32 {
+        let more = taller_by(self.base_font_size(), self.font_size);
+        if more == 0.0 {
+            return height;
+        }
+        // Scaled heights are even: take the even height that grows to them, as heights at 1 are.
+        let below = ((height - more) / 2.0).floor() * 2.0;
+        [below, below + 2.0]
+            .into_iter()
+            .find(|&base| even(base + more) == height)
+            .unwrap_or(snap(height - more, 64.0))
     }
 
     /// The control and row heights mapped by `f`.
@@ -579,14 +665,14 @@ impl Theme {
         if scale == 1.0 {
             return size;
         }
-        scale_size(size, (self.unscaled().font_size, self.font_size), scale)
+        scale_size(size, (self.base_font_size(), self.font_size), scale)
     }
 
     /// `height`, made for a line of text at a text scale of 1, grown as control heights grow.
     pub(crate) fn taller(&self, height: f32) -> f32 {
         match self.text_scale == 1.0 {
             true => height,
-            false => even(height + taller_by(self.unscaled().font_size, self.font_size)),
+            false => even(height + taller_by(self.base_font_size(), self.font_size)),
         }
     }
 
@@ -594,7 +680,21 @@ impl Theme {
     pub(crate) fn taller_rows(&self, height: f32) -> f32 {
         match self.text_scale == 1.0 {
             true => height,
-            false => even(height * self.row_height / self.unscaled().row_height),
+            false => even(height * self.row_height / self.base_height(self.row_height)),
+        }
+    }
+
+    /// The theme for content on a tooltip: its grays lie between the tooltip's two colors, so
+    /// that muted text, key caps and separators show on it as they do on the window.
+    pub(crate) fn on_tooltip(&self) -> Theme {
+        let (surface, text) = (self.tooltip, self.tooltip_foreground);
+        Theme {
+            background: surface,
+            foreground: text,
+            muted: surface.mix(text, 0.1),
+            muted_foreground: surface.mix(text, 0.6),
+            border: surface.mix(text, 0.15),
+            ..*self
         }
     }
 
@@ -603,7 +703,7 @@ impl Theme {
     pub(crate) fn wider(&self, width: f32) -> f32 {
         match self.text_scale == 1.0 {
             true => width,
-            false => even(width * self.font_size / self.unscaled().font_size),
+            false => even(width * self.font_size / self.base_font_size()),
         }
     }
 
@@ -794,3 +894,6 @@ impl BaseColor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

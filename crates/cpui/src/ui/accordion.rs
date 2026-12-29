@@ -192,7 +192,7 @@ impl<'u, 'a> Accordion<'u, 'a> {
         // Arrows move between the titles, stopping at the ends.
         if let Some(at) = focused {
             let mut to = at;
-            for &key in &ui.ctx.input.keys {
+            for &key in ui.ctx.input.widget_keys() {
                 to = match key {
                     Key::Up => to.saturating_sub(1),
                     Key::Down => (to + 1).min(count - 1),
@@ -371,7 +371,7 @@ impl<'a> AccordionItem<'_, 'a> {
         ui.ctx.tree.close();
         ui.ctx.tree.close();
         let access = ui.describe(id, node, accesskit::Role::Button);
-        (access.label, access.expanded) = (self.title, Some(open));
+        (access.label, access.expanded, access.disabled) = (self.title, Some(open), disabled);
         let body = Style::column().w_fill().gap(theme.spacing).padding(Edges {
             // In line with the title.
             left: ITEM_PADDING,

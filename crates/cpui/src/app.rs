@@ -1,5 +1,6 @@
 //! Application entry point, window options and [`run`].
 
+mod popup;
 mod runner;
 mod touch;
 mod view;
@@ -60,7 +61,9 @@ pub trait App: 'static {
     ///
     /// It runs only while some of the area is redrawn, which a change elsewhere in the window need
     /// not cause, and may run more than once in a frame. So only draw here, the same each time, and
-    /// leave changes of state to [`ui`](Self::ui).
+    /// leave changes of state to [`ui`](Self::ui). An
+    /// [animated](crate::Element::animated) area is painted on every refresh without `ui`, and
+    /// reads what moves it here.
     fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
         let _ = (tag, frame, rect);
     }
@@ -167,7 +170,8 @@ pub(crate) struct Requests {
     pub(crate) close: Vec<Window>,
     /// Windows to close if the app agrees.
     pub(crate) request_close: Vec<Window>,
-    pub(crate) focus: Vec<Window>,
+    /// Windows to bring forward, each with the token that lets a compositor allow it.
+    pub(crate) focus: Vec<(Window, Option<String>)>,
     pub(crate) minimize: Vec<Window>,
     /// Windows to hide or, with `true`, show.
     pub(crate) show: Vec<(Window, bool)>,
@@ -374,8 +378,9 @@ impl<'a> AppControl<'a> {
 
     /// Brings `window` to the front with the keyboard after `update` returns, showing it if hidden
     /// and restoring it if minimized, as [`Ui::focus_window`](crate::Ui::focus_window) does for the current window. A
-    /// window that is not open is ignored. On Wayland it asks for attention instead, and on the
-    /// web and mobile it is ignored.
+    /// window that is not open is ignored. On Wayland it asks for attention instead, unless
+    /// [`Self::focus_window_with_token`] gives the compositor the user's own action to go by, and
+    /// on the web and mobile it is ignored.
     ///
     /// # Examples
     ///
@@ -389,7 +394,30 @@ impl<'a> AppControl<'a> {
     /// # });
     /// ```
     pub fn focus_window(&mut self, window: Window) {
-        self.requests.focus.push(window);
+        self.requests.focus.push((window, None));
+    }
+
+    /// As [`Self::focus_window`], with the activation `token` that the desktop gave the user's
+    /// action, such as the launch of the program that was handed over to this one. A Wayland
+    /// compositor takes it for that action and raises the window, where without it the window
+    /// only asks for attention. `None` is as `focus_window`, and so is a token the compositor
+    /// does not accept, as one that was used already or is old. The token is ignored elsewhere.
+    ///
+    /// `cpui_desktop::Activation::activation_token` is the one of a launch that was turned away
+    /// by the running instance.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Window;
+    /// # cpui::doctest::update(|app| {
+    /// // A second launch started by the user, with the token its desktop gave it.
+    /// let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+    /// app.focus_window_with_token(Window::MAIN, token.as_deref());
+    /// # });
+    /// ```
+    pub fn focus_window_with_token(&mut self, window: Window, token: Option<&str>) {
+        self.requests.focus.push((window, token.map(str::to_owned)));
     }
 
     /// Minimizes `window`; [`focus_window`](AppControl::focus_window) brings it back. A hidden
@@ -593,6 +621,8 @@ pub struct Options {
     pub resizable: bool,
     /// Start in full screen.
     pub fullscreen: bool,
+    /// Open maximized. See [`Options::maximized`].
+    pub maximized: bool,
     /// Keep above other windows. See [`Options::always_on_top`].
     pub always_on_top: bool,
     /// The system's title bar and border. See [`Options::decorations`].
@@ -601,6 +631,8 @@ pub struct Options {
     pub transparent: bool,
     /// Let the pointer through to what is behind. See [`Options::click_through`].
     pub click_through: bool,
+    /// Popups may reach past the window. See [`Options::popups_outside`].
+    pub popups_outside: bool,
     /// Take the keyboard focus when opening. See [`Options::focused`].
     pub focused: bool,
     /// Show the window when it opens. See [`Options::visible`].
@@ -645,10 +677,12 @@ impl Default for Options {
             max_size: None,
             resizable: true,
             fullscreen: false,
+            maximized: false,
             always_on_top: false,
             decorations: true,
             transparent: false,
             click_through: false,
+            popups_outside: false,
             focused: true,
             visible: true,
             skip_taskbar: false,
@@ -829,6 +863,38 @@ impl Options {
         self
     }
 
+    /// Sets whether to open the window maximized, or on macOS zoomed, with [`size`](Self::size)
+    /// and [`position`](Self::position) as the place it returns to when restored. Keep
+    /// [`Ui::window_maximized`](crate::Ui::window_maximized) with the window's position and size
+    /// to open it as it was left.
+    ///
+    /// Full screen takes precedence over it, and it leaves [`centered`](Self::centered) nothing
+    /// to do: a window restored is where the system places it, unless it has a position.
+    /// Ignored on the web and mobile.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::Options;
+    ///
+    /// let options = Options::new("Editor").size(960, 640).maximized(true);
+    /// assert!(options.maximized);
+    /// ```
+    #[must_use]
+    pub fn maximized(mut self, maximized: bool) -> Options {
+        self.maximized = maximized;
+        self
+    }
+
+    /// Whether the window opens maximized: not in full screen, nor where the system has no such
+    /// state.
+    pub(crate) fn fills_screen(&self) -> bool {
+        self.maximized
+            && !self.fullscreen
+            && !crate::platform::MOBILE
+            && cfg!(not(target_arch = "wasm32"))
+    }
+
     /// Sets whether to keep the window above other windows. Change it later with
     /// [`Ui::set_always_on_top`](crate::Ui::set_always_on_top).
     ///
@@ -848,7 +914,9 @@ impl Options {
         self
     }
 
-    /// Sets whether the window has the system's title bar and border.
+    /// Sets whether the window opens with the system's title bar and border.
+    ///
+    /// Change this later with [`Ui::set_decorations`](crate::Ui::set_decorations).
     ///
     /// Without them, let a part of the interface move the window with
     /// [`Container::drag_window`](crate::Container::drag_window), and draw the window's buttons
@@ -918,6 +986,29 @@ impl Options {
     #[must_use]
     pub fn click_through(mut self, click_through: bool) -> Options {
         self.click_through = click_through;
+        self
+    }
+
+    /// Lets menus, context menus, popovers, selects, comboboxes, pickers, tooltips and overlays
+    /// beside an anchor or at the pointer reach past the window, as in a window too small to hold
+    /// them: they are kept on the screen instead, and one that does not fit in the window is
+    /// shown in a popup window of its own, which never takes the keyboard. Dialogs, sheets,
+    /// toasts and other overlays stay in the window. A popup past the window closes when the
+    /// window loses the keyboard.
+    ///
+    /// Ignored on Wayland, the web and mobile, and by [offscreen frames](crate::Context::frame).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::Options;
+    ///
+    /// let options = Options::new("Pin").size(80, 60).popups_outside(true);
+    /// assert!(options.popups_outside);
+    /// ```
+    #[must_use]
+    pub fn popups_outside(mut self, popups_outside: bool) -> Options {
+        self.popups_outside = popups_outside;
         self
     }
 
@@ -1003,11 +1094,13 @@ impl Options {
         self
     }
 
-    /// Extends the content into the title bar (macOS): the title bar turns transparent and shows
-    /// only the window buttons, over the top of the content. Keep controls clear of the buttons
+    /// Extends the content into the title bar, on macOS, Windows and Linux: only the window's
+    /// buttons stay, over the top of the content. They are the system's on macOS; on Windows and
+    /// Linux, where the system has none to show alone, CPUI draws them, in the order a Linux
+    /// desktop asks for, and resizes the window by its edges. Keep controls clear of the buttons
     /// with [`Ui::title_bar_insets`](crate::Ui::title_bar_insets), and let a bar of your own move
-    /// the window with [`Container::drag_window`](crate::Container::drag_window). Other platforms
-    /// keep the system title bar, with zero insets.
+    /// the window with [`Container::drag_window`](crate::Container::drag_window). The web and
+    /// mobile ignore it, with zero insets.
     ///
     /// # Examples
     ///

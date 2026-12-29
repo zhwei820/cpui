@@ -8,7 +8,6 @@ use cpui_render::Rect;
 use super::{Kind, Ui};
 use crate::id::Id;
 use crate::input::Shortcut;
-use crate::layout::Side;
 use crate::style::{Align, Edges, Inset, Length, Style};
 
 /// A widget's interaction result.
@@ -47,7 +46,7 @@ pub struct Response {
     pub(crate) changed: bool,
     pub(crate) submitted: bool,
     pub(crate) pasted: bool,
-    /// An alert's close button was pressed.
+    /// The close button of an alert or a badge was pressed.
     pub(crate) closed: bool,
 }
 
@@ -345,8 +344,8 @@ impl Response {
         self.pasted
     }
 
-    /// Whether the [close button](Element::closable) of an alert was pressed, which is not a
-    /// [click](Self::clicked) on the alert.
+    /// Whether the [close button](Element::closable) of an alert or a badge was pressed, which is
+    /// not a [click](Self::clicked) on it.
     ///
     /// # Examples
     ///
@@ -560,7 +559,8 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
 
     /// Disables the widget when `disabled` is true.
     ///
-    /// It is dimmed, ignores pointer and keyboard, and Tab skips it.
+    /// It is dimmed, ignores activation, and Tab skips it unless a button explicitly
+    /// [stays focusable while disabled](Element::focusable_when_disabled).
     ///
     /// # Examples
     ///
@@ -1137,7 +1137,12 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
 
     fn place(&mut self) -> Response {
         let widget = self.widget.take().expect("an element is placed once");
-        let outer = (self.ui.disabled, self.ui.tooltip_pending);
+        let outer = (
+            self.ui.disabled,
+            self.ui.disabled_by_parent,
+            self.ui.tooltip_pending,
+        );
+        self.ui.disabled_by_parent = self.ui.disabled;
         self.ui.disabled |= self.disabled;
         // A widget's inner elements may carry its tooltip, as an icon-only button in a custom
         // widget does.
@@ -1153,7 +1158,11 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
         } else {
             widget.show(self.ui)
         };
-        (self.ui.disabled, self.ui.tooltip_pending) = outer;
+        (
+            self.ui.disabled,
+            self.ui.disabled_by_parent,
+            self.ui.tooltip_pending,
+        ) = outer;
         if std::mem::replace(&mut self.ui.ctx.composite, around) {
             let from = (parts, focusables);
             self.ui.take_from_parts(&mut response, from, self.disabled);
@@ -1194,15 +1203,18 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
             self.ui.ctx.maximize_button = Some(response.id);
         }
         self.describe(response.id, described, first);
+        // What only shows something, as plain text does, is not under the pointer by itself. It
+        // goes under its own parts, as the links of a paragraph.
+        let hit = |&(id, _): &(Id, u32)| id == response.id;
+        // A widget that declared no node, as a hidden segment, has no place for it.
+        let placed = first < self.ui.ctx.tree.nodes.len();
+        if self.tooltip.is_some() && placed && !self.ui.ctx.widgets[parts..].iter().any(hit) {
+            let ctx = &mut *self.ui.ctx;
+            ctx.widgets.insert(parts, (response.id, first as u32));
+            ctx.decorations.push((response.id, first as u32));
+        }
         if let Some(text) = self.tooltip.take() {
-            self.ui.tooltip_range(
-                &response,
-                text,
-                self.tooltip_key,
-                Side::Bottom,
-                Align::Start,
-                None,
-            );
+            self.ui.tooltip_range(&response, text, self.tooltip_key);
         }
         response
     }

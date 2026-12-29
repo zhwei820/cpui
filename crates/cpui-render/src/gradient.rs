@@ -1,5 +1,6 @@
 //! Linear and radial gradients.
 
+use crate::color::{linear_to_srgb, srgb_to_linear};
 use crate::{Color, Rect};
 
 /// How the colors of a gradient are laid out over its box.
@@ -63,8 +64,18 @@ pub(crate) type Fine = [u16; 4];
 
 /// Fills `ramp` with the colors of `stops` at evenly spaced positions from 0 to 1, each passed
 /// through `ink` (the frame's opacity). Without stops, the gradient is transparent.
+///
+/// Colors are interpolated in premultiplied linear sRGB so complementary hues stay luminous
+/// instead of dipping through dark gray, and transparent stops fade without darkening edges.
 pub(crate) fn ramp(stops: &[ColorStop], ink: impl Fn(Color) -> Color, ramp: &mut Vec<Fine>) {
-    let premultiplied = |c: Color| [c.r * c.a, c.g * c.a, c.b * c.a, c.a];
+    let premultiplied = |c: Color| {
+        [
+            srgb_to_linear(c.r) * c.a,
+            srgb_to_linear(c.g) * c.a,
+            srgb_to_linear(c.b) * c.a,
+            c.a,
+        ]
+    };
     let fine = |c: Color| {
         let c = ink(c);
         [c.a, c.r, c.g, c.b].map(|v| (v.clamp(0.0, 1.0) * 255.0 * 256.0) as u16)
@@ -73,6 +84,8 @@ pub(crate) fn ramp(stops: &[ColorStop], ink: impl Fn(Color) -> Color, ramp: &mut
     // Each stop at least as far as the one before.
     let at = |i: usize| stops[..=i].iter().fold(f32::NEG_INFINITY, |a, s| a.max(s.at));
     let mut next = 0;
+    // The later stop around the position, then the colors of both, premultiplied.
+    let mut ends = (0, [0.0; 4], [0.0; 4]);
     ramp.extend((0..RAMP).map(|i| {
         let t = i as f32 / (RAMP - 1) as f32;
         while next < stops.len() && at(next) <= t {
@@ -85,15 +98,18 @@ pub(crate) fn ramp(stops: &[ColorStop], ink: impl Fn(Color) -> Color, ramp: &mut
             n => {
                 let (a, b) = (stops[n - 1].color, stops[n].color);
                 let k = (t - at(n - 1)) / (at(n) - at(n - 1));
-                let (p, q) = (premultiplied(a), premultiplied(b));
+                if ends.0 != n {
+                    ends = (n, premultiplied(a), premultiplied(b));
+                }
+                let (_, p, q) = ends;
                 let [r, g, b, alpha] = std::array::from_fn(|i| p[i] + (q[i] - p[i]) * k);
                 if alpha <= 0.0 {
                     a.alpha(0.0)
                 } else {
                     Color {
-                        r: r / alpha,
-                        g: g / alpha,
-                        b: b / alpha,
+                        r: linear_to_srgb(r / alpha),
+                        g: linear_to_srgb(g / alpha),
+                        b: linear_to_srgb(b / alpha),
                         a: alpha,
                     }
                 }
@@ -156,6 +172,21 @@ impl Layout {
         };
         (t * (RAMP - 1) as f32 + 0.5).clamp(0.0, (RAMP - 1) as f32) as usize
     }
+
+    /// Sets `out` to [`Self::index`] at the centers of the pixels of row `y` from column `x` on.
+    pub(crate) fn indices(self, x: i32, y: i32, out: &mut [u8]) {
+        let y = y as f32 + 0.5;
+        let fill = |out: &mut [u8], layout: Layout| {
+            for (i, out) in out.iter_mut().enumerate() {
+                *out = layout.index((x + i as i32) as f32 + 0.5, y) as u8;
+            }
+        };
+        // One loop for each kind, so that neither branches on it.
+        match self {
+            Layout::Linear { dx, dy, t0 } => fill(out, Layout::Linear { dx, dy, t0 }),
+            Layout::Radial { cx, cy, kx, ky } => fill(out, Layout::Radial { cx, cy, kx, ky }),
+        }
+    }
 }
 
 /// Thresholds of a 4×4 ordered dither, in 1/256 of a level.
@@ -174,8 +205,29 @@ const BAYER: [u16; 16] = {
 /// counted from the gradient's box so that the pattern moves with it.
 #[inline(always)]
 pub(crate) fn dither(color: Fine, x: i32, y: i32) -> u32 {
-    let d = BAYER[((y & 3) * 4 + (x & 3)) as usize];
-    let level = |v: u16| u32::from(v.saturating_add(d) >> 8);
+    let d = u32::from(BAYER[((y & 3) * 4 + (x & 3)) as usize]);
+    let level = |v: u16| (u32::from(v) + d) >> 8;
     let [a, r, g, b] = color.map(level);
     a << 24 | r << 16 | g << 8 | b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ramp_interpolates_in_linear_srgb_space() {
+        let stops = [
+            ColorStop::new(Color::hex(0xff0000), 0.0),
+            ColorStop::new(Color::hex(0x00ff00), 1.0),
+        ];
+        let mut table = Vec::new();
+        ramp(&stops, |c| c, &mut table);
+        // Midpoint between pure red and pure green in linear light is ~188 (not 128 in sRGB).
+        let mid = table[RAMP / 2];
+        let (r, g, b) = (mid[1] >> 8, mid[2] >> 8, mid[3] >> 8);
+        assert!((185..=191).contains(&r), "expected r ~188, got {r}");
+        assert!((185..=191).contains(&g), "expected g ~188, got {g}");
+        assert_eq!(b, 0);
+    }
 }

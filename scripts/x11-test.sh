@@ -3,7 +3,7 @@
 #   scripts/x11-test.sh            # screenshots go to target/tmp/x11-test/
 # Needs Xvfb, openbox, xdotool, xclip, xrdb, ImageMagick (import, convert), dbus
 # (dbus-run-session), python3-dbus and python3-gi. Checks presenting, input, clipboard, resizing,
-# no idle frames, the X resources' font settings and the portal's appearance.
+# no idle frames, the X resources' font settings, the portal's appearance and global shortcuts.
 set -eu
 cd "$(dirname "$0")/.."
 out=target/tmp/x11-test
@@ -13,11 +13,12 @@ hello=${CARGO_TARGET_DIR:-target}/release/examples/hello
 
 Xvfb :99 -screen 0 1000x700x24 >/dev/null 2>&1 &
 xvfb=$!
+# Set before anything else can fail, so that the server never outlives the script.
+trap 'kill $xvfb 2>/dev/null || true' EXIT
 export DISPLAY=:99
 sleep 1
 openbox >/dev/null 2>&1 &
 sleep 0.5
-trap 'kill $xvfb 2>/dev/null || true' EXIT
 
 fail() {
     echo "FAILED: $1" >&2
@@ -60,6 +61,8 @@ sleep 0.5
 copied=$(timeout 3 xclip -o -selection clipboard)
 [ "$copied" = "hello linux pasted 粘贴" ] || fail "text after pasting is '$copied'"
 import -window root "$out/input.png"
+# Leave the text input so its blinking caret does not wake the idle window.
+xdotool mousemove 550 330 click 1
 xdotool windowsize "$(xdotool search --name "Hello CPUI" | head -1)" 520 320
 sleep 0.8
 import -window root "$out/resized.png"
@@ -97,4 +100,7 @@ dark=$(convert "$out/dark.png" -crop 1x1+500+400 -colorspace Gray -format '%[fx:
 light=$(convert "$out/light.png" -crop 1x1+500+400 -colorspace Gray -format '%[fx:int(255*u)]' info:)
 [ "$dark" -lt 60 ] || fail "the window is not dark while the portal reports dark ($dark)"
 [ "$light" -gt 200 ] || fail "the window did not turn light with the portal ($light)"
+# Global shortcuts: keys grabbed on the root window, pressed with xdotool.
+cargo test -p cpui-desktop --lib -- --ignored x11
+
 echo "x11 test passed; screenshots in $out"

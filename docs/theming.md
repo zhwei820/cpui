@@ -67,7 +67,8 @@ Other values:
 | `control_height_sm`, `control_height`, `control_height_lg` | Heights of small, regular and large buttons, inputs and selects (24, 32 and 40 by default). Tab bars use `control_height` |
 | `row_height` | Height of a row in a menu, dropdown, list, table, tree, sidebar or accordion (28 by default). Rows grow with larger text |
 | `spacing` | The base spacing. Other spacings are multiples of it |
-| `motion` | Duration of hover, toggle and other transitions, in seconds (0.12 by default). Menus, popovers, tooltips and other floating panels fade in and out over it, expanding or collapsing a section and opening or closing a dialog over 5/3 of it, and a mouse wheel scrolls each notch over a moment instead of jumping. 0 disables transitions and makes the wheel jump |
+| `motion` | Duration of hover, toggle and other transitions, in seconds (0.12 by default). Menus, popovers, tooltips and other floating panels fade in and out over it, expanding or collapsing a section and opening or closing a dialog over 5/3 of it, and a mouse wheel scrolls each notch over a moment instead of jumping. 0 disables all motion and makes the wheel jump; see [Motion](#7-motion) |
+| `motion_effects` | Which built-in motion effects play while `motion` is not 0: `scroll`, `reorder`, `popup` and `feedback`, all on by default |
 | `disabled_opacity` | Opacity of disabled widgets, 0.5 by default |
 
 The horizontal padding inside a control is derived from `spacing`. Controls of the same size
@@ -132,9 +133,11 @@ fn meter(ui: &mut Ui<'_>, fraction: f32) {
 | Outline and ghost buttons | `surface`, `muted`, `border_strong`, `foreground` |
 | Danger button | `danger`, `danger_hover`, `danger_active`, `danger_foreground` |
 | Text input | `surface`, `border`, `border_strong` (hover), `accent` (caret), `selection` |
-| Checkbox, switch | `accent`, `accent_foreground`, `border_strong`, `radius_sm` |
+| Checkbox | `accent`, `accent_foreground`, `border_strong`, `radius_sm` |
+| Switch | `border_strong` and `muted_foreground` for the off track, `accent` and `accent_hover` for the on track, `switch_thumb_off` (white by default) and `accent_foreground` for the off and on thumb |
 | Slider, progress bar | `accent`, `muted`, `surface` |
 | Badge, alert | `muted` and `foreground`, or a faint tint of `accent`, `success`, `warning` or `danger` with that color as text |
+| Avatar initials | `muted` and `muted_foreground` by default; use `.bg()` and `.text_color()` to override them, and `.bg_gradient()` to layer a gradient over the base |
 | Card | `surface`, `border`, `radius_lg`, `shadow` |
 | Popover, dialog | `surface`, `border`, `radius_lg`, `shadow`; dialogs also use `scrim` |
 | Tooltip | `tooltip`, `tooltip_foreground` |
@@ -157,8 +160,7 @@ Each common adjustment has a dedicated method:
   muted fills. The options are `Neutral`, `Stone`, `Zinc` (default), `Gray` and `Slate`; a dark
   theme uses the dark shades of the chosen palette.
 - `with_accent(color)` changes the accent color. The hover, pressed, focus ring and selection
-  colors are derived from it. Text on the accent is black or white, depending on the accent's
-  brightness.
+  colors are derived from it. Text on the accent is white or black, whichever reads better.
 - `with_font_size(size)` sets the body font size, the same on every platform. The note, heading
   and title sizes scale by the same ratio, to whole pixels. Control and row heights are made for
   text up to 14 px: they grow with larger text and stay with smaller.
@@ -213,6 +215,23 @@ assert!(!rounded.is_dark());
 If you set the `accent` field directly, also set `accent_hover`, `accent_active`, `ring` and
 `selection`; otherwise hover and focus keep the old color. `with_accent` updates all of them.
 
+For a tool denser than `compact()` makes it, set the heights and spacing themselves. A smaller
+font alone does not do it: `with_font_size` takes pixels, and controls stay as tall under smaller
+text, which leaves small text in large boxes.
+
+```rust
+use cpui::Theme;
+
+let mut dense = Theme::light().with_font_size(13);
+(dense.control_height_sm, dense.control_height, dense.control_height_lg) = (18.0, 22.0, 28.0);
+(dense.row_height, dense.spacing) = (20.0, 4.0);
+(dense.radius_sm, dense.radius, dense.radius_lg) = (2.0, 3.0, 6.0);
+assert!(dense.control_height < Theme::light().compact().control_height);
+```
+
+Use the same values for the light and the dark theme. A larger system text size still adds to the
+heights.
+
 ### 5.3 Switching at runtime
 
 An app can change the appearance and the theme at runtime. The current frame is rebuilt with the
@@ -252,6 +271,48 @@ The `theme` example (`cargo run --release -p cpui --example theme`) is a complet
 switches the appearance, accent color, font size, radius and density; its color swatches are a
 custom-drawn widget.
 
+A `Theme` is a plain struct, and CPUI leaves the format of a theme file to the app: read the file
+in a format the app already has, such as JSON or TOML, build the themes with the `with_*` methods
+or by setting fields, and apply them with `ui.set_themes`. To pick up edits while the app runs,
+look at the file's modification time twice a second, which `request_repaint_after` makes the app
+wake for, and read the file only when it has changed:
+
+```rust
+use std::time::{Duration, SystemTime};
+
+use cpui::{Color, Theme, Ui};
+
+struct Skin {
+    path: &'static str,
+    loaded: Option<SystemTime>,
+}
+
+impl Skin {
+    /// Applies the accent color in the file, a hex color such as `16a34a`, when the file changes.
+    fn update(&mut self, ui: &mut Ui<'_>) {
+        ui.request_repaint_after(Duration::from_millis(500));
+        let Ok(changed) = std::fs::metadata(self.path).and_then(|m| m.modified()) else {
+            return;
+        };
+        if self.loaded == Some(changed) {
+            return;
+        }
+        self.loaded = Some(changed);
+        let Ok(text) = std::fs::read_to_string(self.path) else {
+            return;
+        };
+        let Ok(rgb) = u32::from_str_radix(text.trim().trim_start_matches('#'), 16) else {
+            return;
+        };
+        let accent = Color::hex(rgb);
+        ui.set_themes(
+            Theme::light().with_accent(accent),
+            Theme::dark().with_accent(accent),
+        );
+    }
+}
+```
+
 ### 5.4 A theme for part of the window
 
 `ui.with_theme(theme, |ui| ...)` builds and paints what the closure adds with another theme, such
@@ -270,6 +331,20 @@ fn toolbar(ui: &mut Ui<'_>, query: &mut String) {
             ui.text_input(query).placeholder("Search");
             ui.button("Filter");
         });
+    });
+}
+```
+
+To change the color of one widget, give it a theme of its own the same way. The button below is
+green, and the rest of the window keeps its accent color:
+
+```rust
+use cpui::{Color, Ui};
+
+fn save(ui: &mut Ui<'_>) {
+    let green = ui.theme().with_accent(Color::hex(0x16a34a));
+    ui.with_theme(green, |ui| {
+        ui.button("Save").primary();
     });
 }
 ```
@@ -317,6 +392,10 @@ A font is specified in one of four ways:
 
 `Options::mono_font` does the same for monospaced text, which is drawn with `ui.text(…).mono()`.
 
+A color emoji font among the fonts you configure draws the emoji it has in all text, ahead of the
+system's emoji font. The emoji font of Windows has no flags, for example, and listing one that does
+shows them.
+
 Text has nine named weights, from `.font_thin()` to `.font_black()`. For any other weight, use
 `.font_weight(FontWeight(650))`:
 
@@ -328,6 +407,22 @@ fn weights(ui: &mut Ui<'_>) {
     ui.text("Label").font_medium();
     ui.text("Title").font_semibold();
     ui.text("Total").font_bold();
+}
+```
+
+A container gives the text and the paragraphs inside it a weight, a slant or a font, as it does
+a color and a size, and a text that sets its own keeps it; `not_italic` takes an inherited slant
+off. The text of built-in widgets with a style of their own,
+such as headings, titles and buttons, keeps that style:
+
+```rust
+use cpui::Ui;
+
+fn summary(ui: &mut Ui<'_>) {
+    ui.column().font_semibold().children(|ui| {
+        ui.text("Total");
+        ui.text("Tax").font_normal();
+    });
 }
 ```
 
@@ -364,6 +459,12 @@ let article = move |ui: &mut Ui<'_>| {
 - `FontSet::add` registers a `FontStack`, a list of fonts for an additional kind of text, such as
   the body of a document. It returns a `FontKind` that selects those fonts. `FontKind::Math` is
   built in and draws formulas.
+- `features` turns OpenType features on or off for interface and monospaced text, such as
+  slashed zeros (`zero`) or stylistic sets (`ss01`), each with a tag and a value; a stack's own
+  `FontStack::features` replaces the set's list for its kind. Features that replace a character
+  with a single glyph also apply to cell glyphs, such as those of a terminal or code editor.
+  Ligatures still follow the text style, so turning `liga` or `calt` off leaves no ligatures
+  anywhere.
 
 A text widget selects its kind with `.font(kind)`. A canvas draws and measures text with a `Font`,
 which combines the kind, size and style: `p.text(Font::new(body, 16.0).bold(), at, text, color)`.
@@ -447,6 +548,7 @@ multiply.
 
 Hover, switch, checkbox and focus changes transition over the `motion` duration. During a
 transition, only the affected widget is redrawn. Set `motion` to 0 to disable all transitions.
+It is the master switch: turning it back on restores the per-effect choices below.
 
 In custom widgets, `ui.animate(key, target)` returns a value that moves toward the target at the
 same pace:
@@ -477,6 +579,65 @@ fn slide(ui: &mut Ui<'_>, open: &mut bool) {
     ui.checkbox(open, "Show panel");
     let motion = Motion::new(0.18).cubic_bezier(0.2, 0.0, 0.0, 1.0);
     let t = ui.animate_with("panel", if *open { 1.0 } else { 0.0 }, motion);
+    ui.canvas(200, 8).paint(|p| {
+        let accent = p.theme().accent;
+        p.rect(Rect::new(0.0, 0.0, 200.0 * t, 8.0), accent);
+    });
+}
+```
+
+For movement that should carry velocity when a target changes mid-flight, `ui.spring(key, target)`
+returns a value driven by a critically damped spring: from rest it settles without overshoot,
+while a reversal keeps moving briefly before turning back. A new key starts at its target.
+`ui.spring_with(key, target, spring)` takes its own `Spring`, whose `frequency` in radians per
+second sets how fast it moves and whose `damping` ratio sets overshoot; `ui.snap_spring(key,
+value)` places it at a value at rest, clearing its velocity, when a custom widget takes over
+direct manipulation. Supply the target every frame; redraws are requested only until it settles,
+and a theme with `motion` 0 snaps to the target.
+
+```rust
+use cpui::{Rect, Spring, Ui};
+
+fn marker(ui: &mut Ui<'_>, dragging: bool, pointer_x: f32, target_x: f32) {
+    let spring = Spring::critically_damped().frequency(30.0);
+    let x = if dragging {
+        ui.snap_spring("marker", pointer_x)
+    } else {
+        ui.spring_with("marker", target_x, spring)
+    };
+    ui.canvas(200, 8).paint(|p| {
+        let accent = p.theme().accent;
+        p.rect(Rect::new(x, 0.0, 8.0, 8.0), accent);
+    });
+}
+```
+
+### Motion effects
+
+An app can turn off one kind of built-in motion while the rest keeps moving, with
+`theme.with_motion_effect(effect, on)` or `theme.with_motion_effects(effects)`. The effects are
+`MotionEffect::Scroll` for wheel smoothing, smooth list scrolling and scroll snapping,
+`MotionEffect::Reorder` for items sliding into place in a reorderable list,
+`MotionEffect::Popup` for popups, menus, dialogs, toasts and `ui.reveal` fading or sliding, and
+`MotionEffect::Feedback` for hover, focus, press, selection and other control state changes. A
+moving effect that is turned off settles at once and stops asking for frames; direct
+manipulation such as dragging a scrollbar or a touch scroll stays responsive. Turning `motion`
+to 0 and back keeps these choices.
+
+`theme.motion_enabled(effect)` reports whether an effect plays, so custom controls can follow the
+same setting:
+
+```rust
+use cpui::{MotionEffect, Rect, Ui};
+
+fn details(ui: &mut Ui<'_>, open: &mut bool) {
+    ui.checkbox(open, "Show details");
+    let target = if *open { 1.0 } else { 0.0 };
+    let t = if ui.theme().motion_enabled(MotionEffect::Feedback) {
+        ui.animate("details", target)
+    } else {
+        target
+    };
     ui.canvas(200, 8).paint(|p| {
         let accent = p.theme().accent;
         p.rect(Rect::new(0.0, 0.0, 200.0 * t, 8.0), accent);

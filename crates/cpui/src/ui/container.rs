@@ -1,19 +1,21 @@
 //! Containers and their style methods.
 
-use cpui_render::Color;
+use cpui_render::{Color, FontKind, FontWeight};
 
 use super::scroll::{ScrollSetup, Scrollbar};
-use super::{Kind, Response, Ui};
+use super::text::InheritedFont;
+use super::{Kind, OverlayPlace, Response, Ui};
 use crate::element::Content;
-use crate::layout::Place;
-use crate::style::{Align, Edges, Gradient, Length, Look, Sizing, Style};
+use crate::layout::{MAX_SCALE, MIN_SCALE, Place, Transform, sanitize_scale, sanitize_translate};
+use crate::motion::MotionEffect;
+use crate::style::{Align, BoxShadow, Edges, Gradient, Length, Look, Sizing, Style};
 use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy)]
 enum Mode {
     Plain,
     Scroll,
-    Overlay(Place),
+    Overlay(OverlayPlace),
 }
 
 /// A container being declared: chain style methods, then call [`children`](Container::children).
@@ -40,6 +42,7 @@ pub struct Container<'u, 'a> {
     text_size: Option<f32>,
     line_height: Option<f32>,
     tabular_nums: Option<bool>,
+    font: InheritedFont,
     /// Looks for hover, press and focus within.
     hover: Look,
     active: Look,
@@ -49,6 +52,12 @@ pub struct Container<'u, 'a> {
     both_axes: bool,
     setup: ScrollSetup,
     drag_window: bool,
+    /// 2D scale and translation applied to the container's children.
+    child_scale: f32,
+    child_translate: (f32, f32),
+    /// Grid column and row stretch weight ranges in `Tree::grid_weights`.
+    col_weights: (u32, u32),
+    row_weights: (u32, u32),
     placed: bool,
 }
 
@@ -102,6 +111,7 @@ impl<'u, 'a> Container<'u, 'a> {
             text_size: None,
             line_height: None,
             tabular_nums: None,
+            font: InheritedFont::default(),
             hover: Look::default(),
             active: Look::default(),
             focus: Look::default(),
@@ -109,6 +119,10 @@ impl<'u, 'a> Container<'u, 'a> {
             both_axes: false,
             setup: ScrollSetup::default(),
             drag_window: false,
+            child_scale: 1.0,
+            child_translate: (0.0, 0.0),
+            col_weights: (0, 0),
+            row_weights: (0, 0),
             placed: false,
         }
     }
@@ -194,6 +208,7 @@ impl<'u, 'a> Container<'u, 'a> {
         border_solid() => ".border(1, cpui::Color::hex(0xe4e4e7)).border_dashed().border_solid()";
         overflow_hidden() => ".w(80).overflow_hidden()";
         shadow(blur: impl Length, offset: impl Length, color: Color) => ".shadow(12, 2, cpui::Color::hex(0x000000).alpha(0.1))";
+        box_shadow(shadow: BoxShadow) => ".box_shadow(cpui::BoxShadow::new(8, cpui::Color::hex(0x000000).alpha(0.1)).offset(4, 2))";
         ring(width: impl Length, color: Color) => ".ring(3, cpui::Color::hex(0x2563eb).alpha(0.3))";
         opacity(opacity: f32) => ".opacity(0.5)";
     }
@@ -500,6 +515,249 @@ impl<'u, 'a> Container<'u, 'a> {
         self
     }
 
+    /// The weight of text and rich text inside, unless it sets its own: from the font's own weights, and a
+    /// font without a heavier one gets wider strokes. The text of built-in widgets that have a
+    /// weight of their own, such as headings and titles, keeps it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::FontWeight;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_weight(FontWeight(650)).children(|ui| {
+    ///     ui.text("Total");
+    ///     ui.text("$120");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_weight(mut self, weight: FontWeight) -> Self {
+        self.font.weight = Some(weight);
+        self
+    }
+
+    /// Weight 100 ([`FontWeight::THIN`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_thin().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_thin(self) -> Self {
+        self.font_weight(FontWeight::THIN)
+    }
+
+    /// Weight 200 ([`FontWeight::EXTRA_LIGHT`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_extralight().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_extralight(self) -> Self {
+        self.font_weight(FontWeight::EXTRA_LIGHT)
+    }
+
+    /// Weight 300 ([`FontWeight::LIGHT`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_light().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_light(self) -> Self {
+        self.font_weight(FontWeight::LIGHT)
+    }
+
+    /// Weight 400 ([`FontWeight::NORMAL`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_normal().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_normal(self) -> Self {
+        self.font_weight(FontWeight::NORMAL)
+    }
+
+    /// Weight 500 ([`FontWeight::MEDIUM`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_medium().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_medium(self) -> Self {
+        self.font_weight(FontWeight::MEDIUM)
+    }
+
+    /// Weight 600 ([`FontWeight::SEMIBOLD`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_semibold().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_semibold(self) -> Self {
+        self.font_weight(FontWeight::SEMIBOLD)
+    }
+
+    /// Weight 700 ([`FontWeight::BOLD`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_bold().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_bold(self) -> Self {
+        self.font_weight(FontWeight::BOLD)
+    }
+
+    /// Weight 800 ([`FontWeight::EXTRA_BOLD`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_extrabold().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_extrabold(self) -> Self {
+        self.font_weight(FontWeight::EXTRA_BOLD)
+    }
+
+    /// Weight 900 ([`FontWeight::BLACK`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_black().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_black(self) -> Self {
+        self.font_weight(FontWeight::BLACK)
+    }
+
+    /// Italic text inside.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().italic().children(|ui| {
+    ///     ui.text("A quotation");
+    ///     ui.text("and its source");
+    /// });
+    /// # });
+    /// ```
+    pub fn italic(mut self) -> Self {
+        self.font.italic = Some(true);
+        self
+    }
+
+    /// Upright text inside, in place of the italic a container around gives.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().italic().children(|ui| {
+    ///     ui.text("A quotation");
+    ///     ui.row().not_italic().children(|ui| {
+    ///         ui.text("Its source");
+    ///     });
+    /// });
+    /// # });
+    /// ```
+    pub fn not_italic(mut self) -> Self {
+        self.font.italic = Some(false);
+        self
+    }
+
+    /// Monospaced font for text inside; short for `.font(FontKind::Mono)`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().mono().children(|ui| {
+    ///     ui.text("let x = 42;");
+    ///     ui.text("let y = x + 1;");
+    /// });
+    /// # });
+    /// ```
+    pub fn mono(self) -> Self {
+        self.font(FontKind::Mono)
+    }
+
+    /// The font of text inside: a built-in kind, or a stack registered with
+    /// [`Options::fonts`](crate::Options::fonts).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::FontKind;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font(FontKind::Math).children(|ui| {
+    ///     ui.text("∑ aᵢ ≤ ∫ f(x) dx");
+    /// });
+    /// # });
+    /// ```
+    pub fn font(mut self, font: FontKind) -> Self {
+        self.font.kind = Some(font);
+        self
+    }
+
     /// The height of each line of the text and rich text inside, in logical pixels. Headings,
     /// titles and the text of built-in widgets keep their own.
     ///
@@ -705,7 +963,8 @@ impl<'u, 'a> Container<'u, 'a> {
     /// double click there does what it does on the title bar, such as zoom or maximize, and a
     /// right click shows the [window menu](Ui::show_window_menu). The
     /// widgets inside keep their clicks. Disabled, it does neither; a scroll area or an overlay
-    /// ignores it.
+    /// ignores it. What only moves the window, with clicks of its own, calls
+    /// [`Ui::drag_window`] instead.
     ///
     /// # Examples
     ///
@@ -719,6 +978,136 @@ impl<'u, 'a> Container<'u, 'a> {
     /// ```
     pub fn drag_window(mut self) -> Self {
         self.drag_window = true;
+        self
+    }
+
+    /// Scales the container's children and their subtrees by `factor`.
+    ///
+    /// Scaling pivots around the container's content top-left corner, for zoomable views such as
+    /// node graphs, diagrams or previews. To scale the entire interface including popups, menus
+    /// and text, use [`Options::zoom`](crate::Options::zoom) or [`Ui::set_zoom`] instead. The
+    /// container's own box (size, padding, background, border, radius, shadow and clip) stays in
+    /// its parent's coordinate space; its children are laid out at unscaled sizes and drawn,
+    /// hit-tested, focused and described to assistive technology at the scaled coordinates. A
+    /// content-sized container fits the scaled bounds of its children; a fixed or filling one
+    /// gives its children `1 / factor` as much local room. Pair with
+    /// [`translate`](Container::translate) to pan and
+    /// [`overflow_hidden`](Container::overflow_hidden) to clip to a viewport.
+    ///
+    /// `factor` is clamped to `0.05..=16.0` (and composed nested scales stay within that range);
+    /// non-positive or non-finite values fall back to `1.0`. Text keeps its unscaled layout
+    /// advances and is rasterized crisply at the scaled size. Popups, menus, tooltips, selects,
+    /// comboboxes and overlays declared inside open at unscaled sizes in window coordinates,
+    /// anchored to the widget's transformed bounds. [`Ui::pointer`] and [`Response::rect`] report window
+    /// logical coordinates; divide their difference by [`Ui::subtree_scale`] to recover local
+    /// coordinates. A scroll area or an overlay ignores this method; place a scaled container
+    /// inside one, or a scroll area inside a scaled container, instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let zoom = 0.75_f32;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.stack().fill().overflow_hidden().scale(zoom).children(|ui| {
+    ///     ui.card().absolute().left(40).top(40).w(200).children(|ui| {
+    ///         ui.heading("Node A");
+    ///         ui.button("Run");
+    ///     });
+    /// });
+    /// # });
+    /// ```
+    pub fn scale(mut self, factor: f32) -> Self {
+        self.child_scale = sanitize_scale(factor);
+        self
+    }
+
+    /// Shifts the container's children and their subtrees by `(x, y)` logical pixels.
+    ///
+    /// The shift applies in the container's own coordinate space after
+    /// [`scale`](Container::scale): a child point `(lx, ly)` maps to
+    /// `(content_x + x + lx * scale, content_y + y + ly * scale)`. The container's own size does
+    /// not change. Non-finite values count as `0`. A scroll area or an overlay ignores it; place a
+    /// translated container inside one instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let (zoom, pan) = (1.25_f32, (80.0_f32, -40.0_f32));
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.stack()
+    ///     .fill()
+    ///     .overflow_hidden()
+    ///     .scale(zoom)
+    ///     .translate(pan.0, pan.1)
+    ///     .children(|ui| {
+    ///         ui.card().absolute().left(20).top(20).w(180).children(|ui| {
+    ///             ui.text("Panned and zoomed");
+    ///         });
+    ///     });
+    /// # });
+    /// ```
+    pub fn translate(mut self, x: impl Length, y: impl Length) -> Self {
+        self.child_translate = (sanitize_translate(x.px()), sanitize_translate(y.px()));
+        self
+    }
+
+    /// Relative width weights for the columns of a [`grid_cols`](Ui::grid_cols) or
+    /// [`grid`](Ui::grid) container.
+    ///
+    /// Columns share the available width in proportion to their weights; columns beyond `weights`
+    /// default to `1.0`, and non-positive or non-finite values fall back to `1.0`. A child with
+    /// [`col_span`](Container::col_span) receives the sum of the weights of the columns it spans.
+    /// Ignored on containers that are not grids.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.grid_cols(3).col_weights(&[1.0, 2.0, 1.0]).gap(8).children(|ui| {
+    ///     ui.card().children(|ui| {
+    ///         ui.text("Left");
+    ///     });
+    ///     ui.card().children(|ui| {
+    ///         ui.text("Wide center");
+    ///     });
+    ///     ui.card().children(|ui| {
+    ///         ui.text("Right");
+    ///     });
+    /// });
+    /// # });
+    /// ```
+    pub fn col_weights(mut self, weights: &[f32]) -> Self {
+        if self.style.columns > 0 || self.style.column_min > 0.0 {
+            self.col_weights = self.ui.ctx.tree.push_grid_weights(weights);
+        }
+        self
+    }
+
+    /// Relative height weights for the rows of a [`grid_cols`](Ui::grid_cols) or
+    /// [`grid`](Ui::grid) container with a definite height (fixed, filling or `min_h` taller than
+    /// the content).
+    ///
+    /// Rows share the available height in proportion to their weights while keeping at least their
+    /// content height; rows beyond `weights` default to `1.0`, and non-positive or non-finite
+    /// values fall back to `1.0`. Ignored on content-sized or non-grid containers.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.grid_cols(2).h(240).row_weights(&[1.0, 2.0]).gap(8).children(|ui| {
+    ///     for label in ["A", "B", "C", "D"] {
+    ///         ui.card().children(|ui| {
+    ///             ui.text(label);
+    ///         });
+    ///     }
+    /// });
+    /// # });
+    /// ```
+    pub fn row_weights(mut self, weights: &[f32]) -> Self {
+        if self.style.columns > 0 || self.style.column_min > 0.0 {
+            self.row_weights = self.ui.ctx.tree.push_grid_weights(weights);
+        }
         self
     }
 
@@ -871,12 +1260,19 @@ impl<'u, 'a> Container<'u, 'a> {
         self.placed = true;
         let ui = &mut *self.ui;
         let disabled = ui.disabled;
-        let outer = (ui.text_color, ui.text_size, ui.line_height, ui.tabular_nums);
+        let outer = (
+            ui.text_color,
+            ui.text_size,
+            ui.line_height,
+            ui.tabular_nums,
+            ui.font,
+        );
         ui.disabled |= self.disabled;
         ui.tabular_nums = self.tabular_nums.unwrap_or(ui.tabular_nums);
         ui.text_color = self.text_color.or(ui.text_color);
         ui.text_size = self.text_size.or(ui.text_size);
         ui.line_height = self.line_height.or(ui.line_height);
+        ui.font = self.font.over(ui.font);
         let states = !(self.hover.is_empty() && self.active.is_empty() && self.focus.is_empty());
         let (result, response) = match self.mode {
             Mode::Plain => {
@@ -884,20 +1280,35 @@ impl<'u, 'a> Container<'u, 'a> {
                 let disabled = ui.disabled;
                 let mut response = ui.respond(id);
                 let node = ui.open(self.style, Content::Box);
+                let outer_scale = ui.subtree_scale;
+                let total_scale = (outer_scale * self.child_scale).clamp(MIN_SCALE, MAX_SCALE);
+                let local_scale = total_scale / outer_scale;
+                let transform = Transform {
+                    scale: local_scale,
+                    x: self.child_translate.0,
+                    y: self.child_translate.1,
+                };
+                if !transform.is_identity() {
+                    ui.ctx.tree.set_child_transform(node, transform);
+                    ui.subtree_scale = total_scale;
+                }
+                if self.col_weights.1 > 0 || self.row_weights.1 > 0 {
+                    ui.ctx.tree.set_grid_weights(node, self.col_weights, self.row_weights);
+                }
                 let (widgets, focusables) = (ui.ctx.widgets.len(), ui.ctx.focusables.len());
                 let interactive = respond || states || self.drag_window;
                 if interactive && !disabled {
                     ui.ctx.widgets.push((id, node));
                 }
                 let result = ui.nested(id, f);
+                ui.subtree_scale = outer_scale;
                 ui.ctx.tree.close();
                 if self.drag_window && !disabled {
                     let ctx = &mut *ui.ctx;
                     let inside = ctx.widgets[widgets + 1..].iter().map(|&(w, _)| w);
                     ctx.title_bar_widgets.extend(inside);
                     if ui.ctx.active == Some(id) && ui.ctx.dragged() {
-                        ui.drag_window();
-                        ui.ctx.active = None;
+                        (ui.ctx.drag_window, ui.ctx.active) = (true, None);
                     } else if response.double_clicked() {
                         ui.ctx.title_bar_double_click = true;
                     } else if ui.ctx.secondary == Some(id) {
@@ -909,6 +1320,8 @@ impl<'u, 'a> Container<'u, 'a> {
                     response.hovered = live && ui.within(id, widgets, ui.ctx.hovered());
                     let pressed = ui.ctx.active.or(ui.ctx.touched);
                     response.pressed = live && ui.within(id, widgets, pressed);
+                    response.secondary_clicked =
+                        live && ui.clicked_within(id, widgets, ui.ctx.secondary);
                 }
                 if states {
                     let ctx = &mut *ui.ctx;
@@ -943,7 +1356,13 @@ impl<'u, 'a> Container<'u, 'a> {
             }
         };
         ui.disabled = disabled;
-        (ui.text_color, ui.text_size, ui.line_height, ui.tabular_nums) = outer;
+        (
+            ui.text_color,
+            ui.text_size,
+            ui.line_height,
+            ui.tabular_nums,
+            ui.font,
+        ) = outer;
         (result, response)
     }
 }
@@ -1135,7 +1554,7 @@ impl<'a> Ui<'a> {
     /// corners of a control; size and round it as any container.
     ///
     /// Declare it in place of the content, with about the same size, so that nothing moves when
-    /// the content arrives. It redraws continuously, unless the theme has no motion.
+    /// the content arrives. It redraws continuously, unless control feedback motion is off.
     ///
     /// # Examples
     ///
@@ -1153,8 +1572,8 @@ impl<'a> Ui<'a> {
     pub fn skeleton(&mut self) -> Container<'_, 'a> {
         let t = self.ctx.theme;
         // Between full and half strength and back, every two seconds.
-        let strength = if t.motion > 0.0 {
-            let elapsed = self.elapsed().as_secs_f32();
+        let strength = if t.motion_enabled(MotionEffect::Feedback) {
+            let elapsed = (self.elapsed().as_secs_f64() % 2.0) as f32;
             self.ctx.repaint = true;
             0.75 + 0.25 * (elapsed * std::f32::consts::PI).cos()
         } else {
@@ -1168,6 +1587,7 @@ impl<'a> Ui<'a> {
 
     /// A floating layer positioned by `place`. It takes no space, is not clipped by its container,
     /// stays inside the window, and its widgets get the pointer first.
+    /// Use [`Self::overlay_for`] when the placement should track a particular widget.
     ///
     /// # Examples
     ///
@@ -1196,6 +1616,30 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn overlay(&mut self, place: Place) -> Container<'_, 'a> {
-        Container::new(self, Style::column(), Mode::Overlay(place))
+        Container::new(self, Style::column(), Mode::Overlay(place.into()))
+    }
+
+    /// Declares a floating container that follows `anchor`. `place` still sets its geometry:
+    /// derive it from `anchor.rect()` in `App::ui`, even if the rectangle needs to be adjusted.
+    /// If the widget moves or changes size during layout, the overlay is rebuilt in that frame.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Place;
+    /// # cpui::doctest::show(move |ui| {
+    /// let help = ui.button("Help").response();
+    /// let place = Place::Below(help.rect().inset(2.0, 0.0));
+    /// ui.overlay_for(&help, place).p(8).bg_surface().children(|ui| {
+    ///     ui.text("Use F1 for more help");
+    /// });
+    /// # });
+    /// ```
+    pub fn overlay_for(&mut self, anchor: &Response, place: Place) -> Container<'_, 'a> {
+        Container::new(
+            self,
+            Style::column(),
+            Mode::Overlay(place.following(anchor.id)),
+        )
     }
 }

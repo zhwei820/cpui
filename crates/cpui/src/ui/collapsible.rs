@@ -161,7 +161,7 @@ impl<'u, 'a> Collapsible<'u, 'a> {
         });
         ui.ctx.tree.close();
         let access = ui.describe(id, node, accesskit::Role::Button);
-        (access.label, access.expanded) = (self.title, Some(open));
+        (access.label, access.expanded, access.disabled) = (self.title, Some(open), disabled);
         let body = Style::column().w_fill().gap(theme.spacing).padding(crate::style::Edges {
             // Under the title, past the arrow.
             left: crate::style::ITEM_PADDING + ARROW + ARROW_GAP,
@@ -205,7 +205,7 @@ impl<'a> Ui<'a> {
     pub(super) fn begin_reveal(&mut self, id: Id, turn: f32, body: Style) -> bool {
         let moving = turn < 1.0;
         if moving {
-            let full = self.ctx.full_rect_of(id).map_or(0.0, |r| r.h);
+            let full = self.ctx.local_rect_of(id).map_or(0.0, |r| r.h);
             let clip = Style::column().w_fill().h(full * turn).overflow_hidden();
             self.open(clip, Content::Box);
         }

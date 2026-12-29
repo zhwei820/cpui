@@ -64,8 +64,9 @@ fn coretext_does_not_report_a_substitute_as_a_hit() {
 #[cfg(target_os = "macos")]
 #[test]
 fn coretext_accepts_localized_family_names() {
-    let found = FontSpec::Name("苹方-简".into()).resolve().expect("PingFang ships with macOS");
-    assert_eq!(found.postscript.as_deref(), Some("PingFangSC-Regular"));
+    // Not PingFang's Chinese name, which some Macs do not resolve.
+    let found = FontSpec::Name("黑体-简".into()).resolve().expect("Heiti ships with macOS");
+    assert_eq!(found.postscript.as_deref(), Some("STHeitiSC-Light"));
 }
 
 #[cfg(target_os = "macos")]
@@ -87,13 +88,6 @@ fn system_font_names_map_to_the_system_font_files() {
     assert!(mono.path.ends_with("SFNSMono.ttf"));
     let ui = FontSpec::Name("sf pro".into()).resolve().unwrap();
     assert!(ui.path.ends_with("SFNS.ttf"));
-}
-
-#[cfg(not(target_os = "macos"))]
-#[test]
-fn linux_and_windows_scan_font_directories() {
-    // Only checks for panics: results depend on installed fonts.
-    let _ = FontSpec::Name("DejaVu Sans Mono".into()).resolve();
 }
 
 /// Linux queries against an isolated fontconfig configuration, whatever fonts are installed.

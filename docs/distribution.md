@@ -399,6 +399,9 @@ targets:
   outside the project, so the script sandbox must be disabled.
 - `UILaunchScreen` in the project's `info` section is required for a full-screen app. Without
   it, iOS runs the app in a letterboxed compatibility mode.
+- `CADisableMinimumFrameDurationOnPhone`, set to `true` in the same section, lets an iPhone with
+  a 120 Hz display animate above 60 Hz. CPUI asks for 120 Hz, which iOS grants only with this
+  key. iPads need no key, and Low Power Mode keeps every device at 60 Hz.
 - The deployment target is 16.0, the oldest iOS version CPUI supports. Xcode passes it to Cargo.
 
 ### Building and running
@@ -458,6 +461,8 @@ Differences from the desktop:
 - Text input goes through the system keyboard and its input methods only if the manifest names
   `dev.cpui.CpuiActivity`. With the plain `NativeActivity`, key events still arrive, but composed
   text such as pinyin does not.
+- The back button or gesture closes the open dialog, menu or other popup, as Escape does, only if
+  the manifest names `dev.cpui.CpuiActivity`. Otherwise it leaves the app.
 - Suggestions and autocorrect on letter keyboards are disabled, as on iOS.
 - `ui.show_file_dialog` has no result yet.
 

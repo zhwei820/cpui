@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use crate::common::rect_center;
 use cpui::{
-    App, Bitmap, Color, Context, Edges, Frame, FrameOutput, Gradient, IconName, Offscreen, Rect,
-    Sizing, Style, Theme, Ui,
+    App, Bitmap, BoxShadow, Color, Context, Edges, Frame, FrameOutput, Gradient, IconName,
+    Offscreen, Rect, Sizing, Snapshot, Style, Theme, Ui,
 };
 
 #[test]
@@ -100,6 +100,29 @@ impl App for Scene {
     }
 }
 
+/// A host's copy of a frame, updated from its damaged rectangles alone.
+#[derive(Default)]
+struct Host(Vec<u32>);
+
+impl Host {
+    fn upload(&mut self, out: &FrameOutput, frame: &Snapshot) {
+        // Starting from a value no frame holds, the first upload has to cover everything.
+        self.0.resize(frame.pixels.len(), 0x0001_0203);
+        let stride = frame.width as usize;
+        for rect in out.damaged_rects() {
+            let (x, width) = (rect.x as usize, rect.width as usize);
+            for y in rect.y..rect.y + rect.height {
+                let at = y as usize * stride + x;
+                self.0[at..at + width].copy_from_slice(&frame.pixels[at..at + width]);
+            }
+        }
+        assert!(
+            self.0 == frame.pixels,
+            "the damaged rectangles miss pixels that changed"
+        );
+    }
+}
+
 /// `partial` redraws parts of three rotating buffers; `full` redraws every frame.
 struct Pair {
     partial: (Offscreen, Context, Scene),
@@ -109,6 +132,7 @@ struct Pair {
     start: std::time::Instant,
     /// Whether the targets keep alpha, which the frame compared must show.
     transparent: bool,
+    host: Host,
 }
 
 impl Pair {
@@ -123,6 +147,7 @@ impl Pair {
             frame: 0,
             start: std::time::Instant::now(),
             transparent,
+            host: Host::default(),
         }
     }
 
@@ -141,6 +166,7 @@ impl Pair {
         fctx.frame(fr, fapp);
 
         let (a, b) = (r.snapshot(), fr.snapshot());
+        self.host.upload(&out, a);
         if self.transparent && self.frame == 1 {
             // Otherwise both sides could be opaque and still match: the run would prove nothing
             // about the path that keeps alpha.
@@ -200,6 +226,7 @@ fn exercise(p: &mut Pair) {
 
     let idle = p.step(|_| {});
     assert_eq!(idle.damaged, 0.0);
+    assert!(idle.damaged_rects().is_empty());
 
     let at = rect_center(p.scene().button);
     let hover = p.step(|c| c.input.pointer = Some(at));
@@ -284,18 +311,19 @@ fn text_overflowing_its_squeezed_box_is_fully_redrawn() {
     assert_eq!(differ, 0, "partial repaint left {differ} stale pixels");
 }
 
-/// Glyphs taller than their lines leave nothing behind when the text changes.
+/// Glyphs taller than their lines or tightly tracked still repaint completely on a color change.
 #[test]
-fn text_taller_than_its_lines_is_fully_redrawn() {
+fn tight_text_is_fully_redrawn_when_its_color_changes() {
     struct Tight(Color);
     impl App for Tight {
         fn ui(&mut self, ui: &mut Ui<'_>) {
-            ui.column().p(20).children(|ui| {
+            ui.column().p(20).gap(24).children(|ui| {
                 ui.text("Ågjpqy").text_size(28).line_height(8).text_color(self.0);
+                ui.text("Wi").text_size(16).letter_spacing(-25).text_color(self.0);
             });
         }
     }
-    let mut twins = Twins::new(|| Tight(Color::hex(0x111111)), (480.0, 360.0), 1.0, 1);
+    let mut twins = Twins::new(|| Tight(Color::hex(0x111111)), (480.0, 360.0), 2.0, 1);
     twins.step(|_| {});
     twins.each(|_, app| app.0 = Color::hex(0x2563eb));
     twins.step(|_| {});
@@ -308,6 +336,7 @@ struct Twins<A> {
     full: (Offscreen, Context, A),
     start: Instant,
     ms: u64,
+    host: Host,
 }
 
 impl<A: App> Twins<A> {
@@ -319,6 +348,7 @@ impl<A: App> Twins<A> {
             full: (offscreen(), context(), app()),
             start: Instant::now(),
             ms: 0,
+            host: Host::default(),
         }
     }
 
@@ -341,6 +371,7 @@ impl<A: App> Twins<A> {
         renderer.invalidate();
         ctx.frame(renderer, app);
         let (a, b) = (self.partial.0.snapshot(), self.full.0.snapshot());
+        self.host.upload(&out, a);
         let differ = a.pixels.iter().zip(&b.pixels).filter(|(x, y)| x != y).count();
         assert_eq!(differ, 0, "{differ} stale pixels at {} ms", self.ms);
         out
@@ -371,6 +402,57 @@ impl<A: App> Twins<A> {
             self.step(|c| c.input.pointer = None);
         }
     }
+}
+
+#[test]
+fn a_moving_box_shadow_leaves_no_stale_pixels() {
+    #[derive(Default)]
+    struct Panel {
+        hide_shadow: bool,
+        top: f32,
+    }
+    impl App for Panel {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let shadow = BoxShadow::new(6, ui.theme().shadow);
+            let scroll = ui.scroll().size(192, 120).p(20).scrollbar(cpui::Scrollbar::Never);
+            scroll.children(|ui| {
+                let (_, response) = ui
+                    .row()
+                    .size(120, 48)
+                    .bg_surface()
+                    .bordered()
+                    .rounded_md()
+                    .when(!self.hide_shadow, |card| {
+                        card.box_shadow(shadow.offset(-12, -4).spread(7))
+                            .hover(|s| s.box_shadow(shadow.offset(22, -4).spread(-3)))
+                    })
+                    .children_with_response(|_| {});
+                self.top = response.rect().y;
+                ui.row().h(170);
+            });
+        }
+    }
+
+    let mut twins = Twins::new(Panel::default, (320.0, 240.0), 1.5, 3);
+    twins.step(|_| {});
+    let pixel = |x: u32, y: u32, target: &Offscreen| {
+        let image = target.snapshot();
+        image.pixels[(y * image.width + x) as usize]
+    };
+    // The pixel on the left sees the horizontal move; the one above the center sees spread.
+    let left = pixel(6, 66, &twins.partial.0);
+    let above = pixel(120, 12, &twins.partial.0);
+    let at = Some((80.0, 45.0));
+    twins.step(|c| c.input.pointer = at);
+    let moving = twins.step(|c| c.input.pointer = at);
+    assert!(moving.damaged < 320.0 * 240.0 / 2.0, "partial redraw");
+    assert_ne!(pixel(6, 66, &twins.partial.0), left, "the shadow moves");
+    assert_ne!(pixel(120, 12, &twins.partial.0), above, "spread changes");
+
+    twins.step(|c| (c.input.pointer, c.input.scroll) = (at, 34.0));
+    assert!(twins.partial.2.top < 0.0, "the box crosses the scroll clip");
+    twins.each(|_, app| app.hide_shadow = true);
+    twins.step(|c| c.input.pointer = None);
 }
 
 /// Cards with shadows, which cost more to draw again than to copy, one of them changing.

@@ -29,6 +29,7 @@ pub struct TimeInput<'v> {
     step: u8,
     width: Option<Sizing>,
     size: Size,
+    steppers: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -97,6 +98,7 @@ impl<'a> Ui<'a> {
             step: 1,
             width: None,
             size: Size::Medium,
+            steppers: true,
         };
         Element::new(self, input)
     }
@@ -201,6 +203,21 @@ impl Element<'_, '_, TimeInput<'_>> {
     /// ```
     pub fn large(self) -> Self {
         self.with(|t| t.size = Size::Large)
+    }
+
+    /// Omits the − and + buttons beside the field; the keyboard still types and steps the
+    /// segments.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut start = None;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.time_input(&mut start).no_steppers();
+    /// # });
+    /// ```
+    pub fn no_steppers(self) -> Self {
+        self.with(|t| t.steppers = false)
     }
 }
 
@@ -324,6 +341,7 @@ impl Widget for TimeInput<'_> {
             step,
             width,
             size,
+            steppers,
         } = self;
         let id = ui.next_id(Kind::Number);
         let (t, locale, disabled) = (ui.ctx.theme, ui.ctx.locale, ui.disabled);
@@ -365,7 +383,11 @@ impl Widget for TimeInput<'_> {
             let set = ui.ctx.access_value.take_if(|(to, _)| *to == part(segment));
             if let Some(number) = set.and_then(|(_, text)| text.trim().parse::<u8>().ok()) {
                 match segment {
-                    Segment::Hour if number < 24 => entry.set_hour(number),
+                    // As the segment reads: on the 12-hour clock, of the morning or afternoon.
+                    Segment::Hour if twelve && (1..=12).contains(&number) => {
+                        entry.set_hour(number % 12 + 12 * u8::from(entry.afternoon));
+                    }
+                    Segment::Hour if !twelve && number < 24 => entry.set_hour(number),
                     Segment::Minute if number < 60 => entry.minute = Some(number),
                     _ => continue,
                 }
@@ -378,7 +400,7 @@ impl Widget for TimeInput<'_> {
                 entry.first = None;
             }
             let next = |to: usize| (to + 1).min(segments.len() - 1);
-            for &key in &ui.ctx.input.keys {
+            for &key in ui.ctx.input.widget_keys() {
                 match key {
                     Key::Up | Key::Down => {
                         entry.step(segments[to], key == Key::Up, step, twelve);
@@ -402,7 +424,7 @@ impl Widget for TimeInput<'_> {
                 }
                 entry.first = None;
             }
-            for c in ui.ctx.input.text.chars() {
+            for c in ui.ctx.input.widget_text().chars() {
                 let segment = segments[to];
                 if segment == Segment::Period {
                     if let Some(afternoon) = afternoon_of(c, &locale) {
@@ -523,27 +545,29 @@ impl Widget for TimeInput<'_> {
             }
         });
         ui.ctx.tree.close();
-        // As a number input's: they step as they are held, and stop at the limits.
-        let shown = entry.time();
         let mut stepping = false;
-        ui.nested(id, |ui| {
-            for up in [false, true] {
-                let (label, icon, limit) = match up {
-                    false => (locale.decrease, IconName::Minus, min),
-                    true => (locale.increase, IconName::Plus, max),
-                };
-                let at_end = (shown.zip(limit))
-                    .is_some_and(|(time, end)| if up { time >= end } else { time <= end });
-                let button = ui.button(label).icon(icon).icon_only().tooltip(label);
-                let button = button.control_size(size).disabled(at_end).response();
-                stepping |= button.focused();
-                if stepper_steps(ui, &button) {
-                    (entry.first, edited) = (None, true);
-                    entry.step(entry.current, up, step, twelve);
-                    ui.ctx.relayout = true;
+        if steppers {
+            // As a number input's: they step as they are held, and stop at the limits.
+            let shown = entry.time();
+            ui.nested(id, |ui| {
+                for up in [false, true] {
+                    let (label, icon, limit) = match up {
+                        false => (locale.decrease, IconName::Minus, min),
+                        true => (locale.increase, IconName::Plus, max),
+                    };
+                    let at_end = (shown.zip(limit))
+                        .is_some_and(|(time, end)| if up { time >= end } else { time <= end });
+                    let button = ui.button(label).icon(icon).icon_only().tooltip(label);
+                    let button = button.control_size(size).disabled(at_end).response();
+                    stepping |= button.focused();
+                    if stepper_steps(ui, &button) {
+                        (entry.first, edited) = (None, true);
+                        entry.step(entry.current, up, step, twelve);
+                        ui.ctx.relayout = true;
+                    }
                 }
-            }
-        });
+            });
+        }
         ui.ctx.tree.close();
         // After its parts, so that what is said of the widget goes to the whole.
         let disabled = ui.disabled;

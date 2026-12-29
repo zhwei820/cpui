@@ -367,6 +367,32 @@ impl Falloff {
     }
 }
 
+/// Pixel coverage (`0..=255`) inside `area` rounded by corner radius `r`, at physical pixel
+/// `(x, y)`.
+///
+/// Pixels strictly inside or outside the corner arc exit after a single center check; pixels
+/// straddling the boundary use 2×2 sub-pixel SDF averaging so small radii (`2–4 px`) stay smooth
+/// and symmetric across fills, clips, gradients, and restored corners.
+#[inline(always)]
+pub(super) fn rounded_coverage(area: IRect, r: f32, x: i32, y: i32) -> u32 {
+    let (fx, fy) = (x as f32, y as f32);
+    let d = rounded_distance(area, r, fx + 0.5, fy + 0.5);
+    if d <= -0.75 {
+        return 255;
+    }
+    if d >= 0.75 {
+        return 0;
+    }
+    let mut sum = 0.0f32;
+    for oy in [0.25, 0.75] {
+        for ox in [0.25, 0.75] {
+            let sd = rounded_distance(area, r, fx + ox, fy + oy);
+            sum += (0.5 - 2.0 * sd).clamp(0.0, 1.0);
+        }
+    }
+    (sum * (255.0 / 4.0) + 0.5) as u32
+}
+
 /// Signed distance to the rounded rectangle's edge, negative inside.
 #[inline(always)]
 fn rounded_distance(area: IRect, r: f32, px: f32, py: f32) -> f32 {
@@ -753,13 +779,13 @@ impl Canvas<'_> {
 
                 for (start, part) in [(a, left), (mid1, right)] {
                     for (i, p) in part.iter_mut().enumerate() {
-                        let px = (start + i as i32) as f32 + 0.5;
+                        let x = start + i as i32;
+                        let px = x as f32 + 0.5;
                         let r = corner_radius(radii, px < center.0, py < center.1);
-                        let d = rounded_distance(area, r, px, py);
-                        let cov = ((0.5 - d).clamp(0.0, 1.0) * 255.0) as u32;
+                        let cov = rounded_coverage(area, r, x, y);
 
                         if cov > 0 {
-                            let color = tint.map_or(color, |t| t.at(start + i as i32, y));
+                            let color = tint.map_or(color, |t| t.at(x, y));
                             *p = if alpha {
                                 blend_alpha(*p, color, cov)
                             } else {
@@ -809,15 +835,12 @@ impl Canvas<'_> {
             };
 
             for y in v.y0..v.y1 {
-                let py = y as f32 + 0.5;
-
                 for (i, p) in self.span(y, v.x0, v.x1).iter_mut().enumerate() {
-                    let px = (v.x0 + i as i32) as f32 + 0.5;
-                    let d = rounded_distance(area, r, px, py);
-                    let cov = ((0.5 + d).clamp(0.0, 1.0) * 255.0) as u32;
+                    let x = v.x0 + i as i32;
+                    let cov = 255 - rounded_coverage(area, r, x, y);
 
                     if cov > 0 {
-                        let color = tint.map_or(color, |t| t.at(v.x0 + i as i32, y));
+                        let color = tint.map_or(color, |t| t.at(x, y));
                         *p = if ALPHA {
                             blend_alpha(*p, color, cov)
                         } else {
@@ -830,23 +853,23 @@ impl Canvas<'_> {
     }
 
     /// Puts the pixels `saved` from `tiles` back outside the corners of `area` rounded by `radii`,
-    /// blended with what is drawn there along the arcs.
+    /// or `inside` them, blended with what is drawn there along the arcs.
     pub(crate) fn restore_rounded_corners(
         &mut self,
         area: IRect,
         radii: [f32; 4],
         tiles: [IRect; 4],
         saved: &[u32],
+        inside: bool,
     ) {
         let alpha = self.alpha;
         let mut saved = saved.iter();
         for (tile, r) in tiles.into_iter().zip(radii) {
             for y in tile.y0..tile.y1 {
-                let py = y as f32 + 0.5;
                 let row = self.span(y, tile.x0, tile.x1).iter_mut().zip(saved.by_ref());
                 for (x, (p, &backdrop)) in (tile.x0..).zip(row) {
-                    let d = rounded_distance(area, r, x as f32 + 0.5, py);
-                    match ((0.5 - d).clamp(0.0, 1.0) * 255.0) as u32 {
+                    let cov = rounded_coverage(area, r, x, y);
+                    match if inside { 255 - cov } else { cov } {
                         0 => *p = backdrop,
                         255 => {}
                         cov if alpha => *p = mix_premul(backdrop, *p, cov),
@@ -868,6 +891,10 @@ impl Canvas<'_> {
         clip: IRect,
         covered: Option<Covered>,
     ) {
+        // Without a fade, the edge is antialiased as a fill's.
+        if blur < 0.5 {
+            return self.rounded_rect(area, radii, color, clip, covered, None);
+        }
         match self.alpha {
             true => self.shadow_as::<true>(area, radii, blur, color, clip, covered),
             false => self.shadow_as::<false>(area, radii, blur, color, clip, covered),
@@ -917,7 +944,7 @@ impl Canvas<'_> {
             for (start, end) in uncovered(v, covered, y) {
                 // Along a row, the opacity rises toward the middle of the shadow and falls after
                 // it: two binary searches find the part at its peak, which blends as one span.
-                let (first, last) = match end - start >= SHADOW_SPAN && blur > 0.0 {
+                let (first, last) = match end - start >= SHADOW_SPAN {
                     true => {
                         let center = middle.clamp(start, end - 1);
                         let peak = opacity(center);
@@ -990,25 +1017,14 @@ impl Canvas<'_> {
 
         for y in v.y0..v.y1 {
             let src = (y - area.y0) as usize * w + (v.x0 - area.x0) as usize;
-            let pixels = self.row(y, v).iter_mut().zip(&data[src..src + cols]);
+            let mask = &data[src..src + cols];
+            let row = self.row(y, v);
 
-            if opacity == 255 {
-                for (p, &m) in pixels {
-                    *p = if alpha {
-                        mix_alpha(*p, color, u32::from(m))
-                    } else {
-                        mix(*p, color, u32::from(m))
-                    };
-                }
-            } else {
-                for (p, &m) in pixels {
-                    let sa = div255(opacity * u32::from(m));
-                    *p = if alpha {
-                        mix_alpha(*p, color, sa)
-                    } else {
-                        mix(*p, color, sa)
-                    };
-                }
+            match (alpha, opacity == 255) {
+                (false, true) => wide::mix_mask(row, mask, color),
+                (true, true) => wide::mix_mask_alpha(row, mask, color),
+                (false, false) => wide::mix_mask_opacity(row, mask, color, opacity),
+                (true, false) => wide::mix_mask_opacity_alpha(row, mask, color, opacity),
             }
         }
     }
@@ -1047,17 +1063,7 @@ impl Canvas<'_> {
         for y in v.y0..v.y1 {
             let src = ((y - area.y0) as usize * w + (v.x0 - area.x0) as usize) * 3;
             let coverage = data[src..src + cols * 3].as_chunks::<3>().0;
-            for (p, &rgb) in self.row(y, v).iter_mut().zip(coverage) {
-                let rgb = match alpha {
-                    255 => rgb.map(u32::from),
-                    _ => rgb.map(|m| div255(alpha * u32::from(m))),
-                };
-                match rgb {
-                    [0, 0, 0] => {}
-                    [r, g, b] if r == g && g == b => *p = mix(*p, color, r),
-                    rgb => *p = mix_channels(*p, color, rgb),
-                }
-            }
+            wide::mix_subpixel(self.row(y, v), coverage, color, alpha);
         }
     }
 
@@ -1080,23 +1086,28 @@ impl Canvas<'_> {
             return;
         };
         let (w, cols) = (area.width(), v.width());
-        let alpha = ALPHA;
+        let (stride, threads) = (self.stride, self.threads);
+        let work = v.pixels() * BLEND_COST;
 
-        for y in v.y0..v.y1 {
-            let src = ((y - area.y0) as usize * w + (v.x0 - area.x0) as usize) * 4;
+        parallel::bands(
+            self.lines(v.y0, v.y1),
+            stride,
+            threads,
+            work,
+            |first, band| {
+                for (i, line) in band.chunks_mut(stride).enumerate() {
+                    let y = v.y0 + (first + i) as i32;
+                    let src = ((y - area.y0) as usize * w + (v.x0 - area.x0) as usize) * 4;
+                    let pixels = data[src..src + cols * 4].as_chunks::<4>().0;
+                    let row = &mut line[v.x0 as usize..v.x1 as usize];
 
-            for (p, rgba) in
-                self.row(y, v).iter_mut().zip(data[src..src + cols * 4].as_chunks::<4>().0)
-            {
-                let [r, g, b, a] = rgba.map(u32::from);
-                let color = (a << 24) | (r << 16) | (g << 8) | b;
-                *p = if alpha {
-                    blend_alpha(*p, color, opacity)
-                } else {
-                    blend(*p, color, opacity)
-                };
-            }
-        }
+                    match ALPHA {
+                        true => wide::mix_rgba_alpha(row, pixels, opacity),
+                        false => wide::mix_rgba(row, pixels, opacity),
+                    }
+                }
+            },
+        );
     }
 
     /// Scales a non-premultiplied RGBA bitmap of `size` into `area` by nearest neighbor.
@@ -1134,27 +1145,31 @@ impl Canvas<'_> {
             return;
         }
         let (w, h) = (area.width(), area.height());
+        if (w, h) == (width, height) {
+            return self.rgba_as::<ALPHA>(area, data, opacity, clip);
+        }
         // 32-bit fraction fixed point. The step must round up, or pixels on a source boundary
         // take the previous pixel, unlike the vertical integer division.
         let step = ((width as u64) << 32).div_ceil(w as u64);
         let first = (v.x0 - area.x0) as u64 * step;
-        let alpha = ALPHA;
-        for y in v.y0..v.y1 {
-            let row = ((y - area.y0) as usize * height / h).min(height - 1);
-            let line = &data[row * width * 4..(row + 1) * width * 4];
-            let mut at = first;
-            for p in self.row(y, v) {
-                let x = ((at >> 32) as usize).min(width - 1) * 4;
-                let [r, g, b, a] = [line[x], line[x + 1], line[x + 2], line[x + 3]].map(u32::from);
-                let color = (a << 24) | (r << 16) | (g << 8) | b;
-                *p = if alpha {
-                    blend_alpha(*p, color, opacity)
-                } else {
-                    blend(*p, color, opacity)
-                };
-                at += step;
-            }
-        }
+        let (stride, threads) = (self.stride, self.threads);
+        let work = v.pixels() * BLEND_COST;
+        parallel::bands(
+            self.lines(v.y0, v.y1),
+            stride,
+            threads,
+            work,
+            |start, band| {
+                for (i, out) in band.chunks_mut(stride).enumerate() {
+                    let y = v.y0 + (start + i) as i32;
+                    let row = ((y - area.y0) as usize * height / h).min(height - 1);
+                    let pixels = &data[row * width * 4..(row + 1) * width * 4];
+                    let pixels = pixels.as_chunks::<4>().0;
+                    let out = &mut out[v.x0 as usize..v.x1 as usize];
+                    scale_row::<ALPHA>(out, pixels, (first, step), opacity);
+                }
+            },
+        );
     }
 
     /// Fills an antialiased convex polygon (physical pixels, either winding), moved by `shift`
@@ -1253,6 +1268,29 @@ impl Canvas<'_> {
     fn span(&mut self, y: i32, x0: i32, x1: i32) -> &mut [u32] {
         let start = (y as usize - self.top) * self.stride;
         &mut self.px[start + x0 as usize..start + x1 as usize]
+    }
+}
+
+/// Blends into `row` the non-premultiplied RGBA `pixels` at `at` and every `step` after it, both
+/// with a 32-bit fraction.
+fn scale_row<const ALPHA: bool>(
+    row: &mut [u32],
+    pixels: &[[u8; 4]],
+    (mut at, step): (u64, u64),
+    opacity: u32,
+) {
+    let Some(last) = pixels.len().checked_sub(1) else {
+        return;
+    };
+    for p in row {
+        let [r, g, b, a] = pixels[((at >> 32) as usize).min(last)];
+        let color = u32::from_le_bytes([b, g, r, a]);
+        *p = if ALPHA {
+            blend_alpha(*p, color, opacity)
+        } else {
+            blend(*p, color, opacity)
+        };
+        at += step;
     }
 }
 

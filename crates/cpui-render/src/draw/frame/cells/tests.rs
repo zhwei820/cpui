@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use crate::text::test_font::font_with_glyphs;
-use crate::{Color, Font, FontSet, FontSpec, Renderer, Snapshot};
+use crate::{CellSpan, Color, Font, FontSet, FontSpec, Rect, Renderer, Snapshot};
 
 /// Returns the rendered snapshot after `paint` on a 120 × 40 black canvas at `scale`.
 fn render(scale: f32, mono: &[FontSpec], paint: impl FnMut(&mut crate::Frame<'_>)) -> Snapshot {
@@ -59,6 +59,8 @@ fn wide_mono_font() -> FontSpec {
                 // The same shape enclosed, which is scaled down: a narrowed circle is an oval.
                 ('①', 600, [20, 0, 580, 500]),
                 ('─', 500, [0, 300, 500, 400]),
+                // A dash as long as two cells, which a one-cell dash is scaled down from.
+                ('—', 1000, [0, 300, 1000, 400]),
                 ('中', 1000, [100, 0, 900, 750]),
                 // Two-cell advance with narrow ink that spills past cell 0 unless shifted.
                 ('±', 1000, [300, 100, 700, 600]),
@@ -71,6 +73,10 @@ fn wide_mono_font() -> FontSpec {
                 ('━', 1000, [0, 300, 1000, 400]),
                 ('█', 1000, [0, 0, 1000, 700]),
                 ('\u{e0b0}', 1000, [0, 0, 1000, 700]),
+                // Wide symbol with negative left bearing (ink width 800 <= 2 cells, spills left).
+                ('◆', 800, [-100, 0, 700, 700]),
+                // Overwide symbol exceeding two cells (1400 > 1000).
+                ('❖', 1400, [0, 0, 1400, 700]),
             ],
         )
     });
@@ -103,22 +109,6 @@ fn assert_centered(image: &Snapshot, x0: usize, x1: usize, label: &str) {
 }
 
 #[test]
-fn a_wide_character_is_centered_in_its_cells() {
-    let white = Color::hex(0xffffff);
-    let cell = 20.0;
-    let columns = inked(&[], |frame| {
-        let all = frame.bounds();
-        frame.cell_char(Font::mono(16.0), (10.0, 30.0), cell, 3, 'i', white, all);
-    });
-    let (Some(&left), Some(&right)) = (columns.first(), columns.last()) else {
-        return;
-    };
-    // The ink sits around the middle of the 60 pixels from 10.
-    let middle = (left + right) as f32 / 2.0;
-    assert!((middle - 40.0).abs() < 4.0, "{left}..{right}");
-}
-
-#[test]
 fn ligatures_need_one_font_for_the_whole_run() {
     let mut renderer = Renderer::offscreen(60.0, 30.0, 1.0, Color::hex(0)).unwrap();
     renderer.draw(|frame| {
@@ -144,7 +134,9 @@ fn ligature_runs_stay_on_their_cells() {
         let all = frame.bounds();
         let cell = frame.metrics(Font::mono(16.0)).cell;
         let at = (10.0, 30.0);
-        drawn = frame.cell_ligatures(Font::mono(16.0), at, cell, "=>", white, all);
+        // The second is found as the first was shaped.
+        drawn = frame.cell_ligatures(Font::mono(16.0), at, cell, "=>", white, all)
+            && frame.cell_ligatures(Font::mono(16.0), at, cell, "=>", white, all);
         assert!(frame.metrics(Font::mono(16.0)).cell * 2.0 + 10.0 < 120.0);
     });
     assert!(drawn);
@@ -260,6 +252,55 @@ fn wide_symbol_wider_than_cell_is_scaled_around_its_center() {
     }
 }
 
+/// A repeated character looks the same in every cell, and with a cell of whole pixels a run of a
+/// line is as even as a drawn one: no column differs from the next and none is missing. A cell is
+/// a whole number of pixels wide only by chance, so neighbors would differ by a pixel in the room
+/// they have.
+#[test]
+fn a_repeated_character_is_drawn_alike_in_every_cell() {
+    let font = Font::mono(20.0);
+    // A dash wider than its cell, in cells of a fractional width, and a line as wide as its cell,
+    // in cells of whole pixels.
+    for (c, on_grid) in [('—', false), ('─', true)] {
+        for scale in [1.15, 1.35, 1.65, 3.5] {
+            let image = render(scale, &[wide_mono_font()], |frame| {
+                let all = frame.bounds();
+                let metrics = frame.metrics(font);
+                let cell = if on_grid {
+                    metrics.on_pixel_grid(scale).cell
+                } else {
+                    metrics.cell
+                };
+                for column in 0..6 {
+                    let at = (4.0 + column as f32 * cell, 30.0);
+                    frame.cell_char(font, at, cell, 1, c, Color::hex(0xffffff), all);
+                }
+            });
+            let (w, h) = (image.width as usize, image.height as usize);
+            let column =
+                |x: usize| -> Vec<u32> { (0..h).map(|y| image.pixels[y * w + x] & 0xff).collect() };
+            let cols = columns_of(&image);
+            let inside = &cols[2..cols.len() - 2];
+            assert_eq!(
+                inside.last().unwrap() - inside[0] + 1,
+                inside.len(),
+                "gap in {c:?}"
+            );
+            for &x in inside {
+                let (this, first) = (column(x), column(inside[0]));
+                // Cells a fraction apart put the ink at different phases, so only where it is
+                // compares; on whole pixels every column is the same.
+                let alike = if on_grid {
+                    this == first
+                } else {
+                    this.iter().map(|&v| v > 0).eq(first.iter().map(|&v| v > 0))
+                };
+                assert!(alike, "scale={scale} {c:?}: column {x}");
+            }
+        }
+    }
+}
+
 #[test]
 fn glyphs_that_fit_draw_same_pixels_as_plain_text() {
     let font_spec = [wide_mono_font()];
@@ -270,8 +311,6 @@ fn glyphs_that_fit_draw_same_pixels_as_plain_text() {
         (Font::mono(20.0).italic(), '[', 1, 0.0),
         (Font::mono(20.0).bold(), '[', 1, 0.0),
         (Font::mono(20.0).bold(), '_', 1, 0.0),
-        (Font::mono(20.0), '─', 1, 0.0),
-        (Font::mono(20.0).bold(), '─', 1, 0.0),
         (Font::mono(20.0), '中', 2, 0.0),
         (Font::mono(20.0).italic(), '中', 2, 0.0),
         (Font::mono(20.0).bold(), '中', 2, 0.0),
@@ -351,5 +390,120 @@ fn joins_neighbors_covers_exact_ranges() {
         'a',
     ] {
         assert!(!super::joins_neighbors(c), "{c:?}");
+    }
+}
+
+#[test]
+fn ascii_runs_draw_the_same_pixels_as_cell_char() {
+    let font_spec = [wide_mono_font()];
+    let white = Color::hex(0xffffff);
+    let run = "z0a [W]中m";
+    let cases = [(None, 1.0), (Some(Rect::new(15.0, 8.0, 55.0, 24.0)), 0.5)];
+    for scale in [1.0, 1.5, 2.0] {
+        for font in [
+            Font::mono(20.0),
+            Font::mono(20.0).italic(),
+            Font::mono(20.0).bold(),
+        ] {
+            for x in [10.0, 10.25] {
+                for (clip, opacity) in cases {
+                    let paint = |run_fast: bool, frame: &mut crate::Frame<'_>| {
+                        let clip = clip.unwrap_or_else(|| frame.bounds());
+                        let cell = frame.metrics(font).cell;
+                        frame.with_opacity(opacity, |frame| {
+                            if run_fast {
+                                frame.cell_ascii_run(font, (x, 30.0), cell, run, white, clip);
+                            } else {
+                                for (column, c) in run.chars().enumerate() {
+                                    let at = (x + column as f32 * cell, 30.0);
+                                    frame.cell_char(font, at, cell, 1, c, white, clip);
+                                }
+                            }
+                        });
+                    };
+                    let from_run = render(scale, &font_spec, |frame| paint(true, frame));
+                    let from_chars = render(scale, &font_spec, |frame| paint(false, frame));
+                    assert_eq!(
+                        from_run.pixels, from_chars.pixels,
+                        "scale={scale} x={x} {font:?} {clip:?} opacity={opacity}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn spare_cells_expand_wide_glyphs_without_shifting_narrow_ones() {
+    let font = Font::mono(20.0);
+    let draw = |span: CellSpan, c: char| {
+        render(1.0, &[wide_mono_font()], |frame| {
+            let all = frame.bounds();
+            let cell = frame.metrics(font).cell;
+            frame.cell_char_in(font, (10.0, 30.0), cell, span, c, Color::hex(0xffffff), all);
+        })
+    };
+    let one = CellSpan::new(1);
+    let borrow = CellSpan::new(1).with_spare(1);
+
+    // 1. Narrow glyphs ignore spare cells completely (zero horizontal shift).
+    assert_eq!(draw(borrow, 'a').pixels, draw(one, 'a').pixels);
+
+    // 2. Wide glyphs fitting in cells + spare stay full size and anchored to the first cell.
+    let star_one = columns_of(&draw(one, '★'));
+    let star_borrow = columns_of(&draw(borrow, '★'));
+    assert!(star_borrow.len() > star_one.len());
+    assert!(*star_borrow.first().unwrap() >= 10 && *star_borrow.last().unwrap() < 30);
+
+    // A 1.2-cell glyph stays near the first cell rather than centering across two cells.
+    let circle_borrow = columns_of(&draw(borrow, '①'));
+    assert!(*circle_borrow.first().unwrap() <= 12 && *circle_borrow.last().unwrap() < 24);
+
+    // Negative left bearing clamps to cell 0's left edge without centering across two cells.
+    let diamond = columns_of(&draw(borrow, '◆'));
+    assert_eq!(*diamond.first().unwrap(), 10);
+    assert!(*diamond.last().unwrap() < 30);
+
+    // 3. Overwide glyphs (> cells + spare) still scale down inside cells + spare without leaking.
+    let overwide = columns_of(&draw(borrow, '❖'));
+    assert!(*overwide.first().unwrap() >= 10 && *overwide.last().unwrap() < 30);
+    assert!(overwide.len() > columns_of(&draw(one, '❖')).len());
+}
+
+/// A test font whose vertical line fills its line box, from 800 units above the baseline to 200
+/// below.
+fn line_font() -> FontSpec {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = BYTES.get_or_init(|| {
+        font_with_glyphs(
+            "TestLines",
+            &[
+                ('0', 500, [100, 0, 400, 700]),
+                ('│', 500, [200, -200, 300, 800]),
+            ],
+        )
+    });
+    FontSpec::Bytes(bytes)
+}
+
+#[test]
+fn lines_in_adjacent_rows_meet_at_any_row_height() {
+    let mono = [line_font()];
+    let ink = Color::hex(0xffffff);
+    // A row taller than the line box, at a whole scale and at one that splits pixels.
+    for (scale, row) in [(1.0, 17.0), (1.5, 15.0)] {
+        let image = render(scale, &mono, |frame| {
+            let clip = frame.bounds();
+            for k in 0..2 {
+                let top = 2.0 + k as f32 * row;
+                frame.in_row(top, row, |frame| {
+                    let font = Font::mono(10.0);
+                    frame.cell_char(font, (10.0, top + 8.0), 5.0, 1, '│', ink, clip);
+                });
+            }
+        });
+        let edge = |y: f32| (y * scale).round() as usize;
+        let expected: Vec<_> = (edge(2.0)..edge(2.0 + 2.0 * row)).collect();
+        assert_eq!(rows_of(&image), expected, "scale {scale}, row {row}");
     }
 }

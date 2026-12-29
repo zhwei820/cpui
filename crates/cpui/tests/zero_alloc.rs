@@ -7,8 +7,8 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use cpui::{
-    App, Color, Context, FillRule, Frame, Keymap, Offscreen, Path, Rect, Shortcut, Sizing,
-    StrokeStyle, Style, Theme, Ui,
+    App, BoxShadow, Color, Context, FillRule, Frame, Keymap, Offscreen, Path, Rect, Shortcut,
+    Sizing, StrokeStyle, Style, Theme, Ui,
 };
 
 cpui::actions! {
@@ -101,6 +101,9 @@ struct Everything {
     card: cpui_render::Capture,
     path: Path,
     time: Option<cpui::Time>,
+    amount: i32,
+    /// Longer than most: its dots are kept from frame to frame.
+    secret: String,
 }
 
 const CITIES: [(usize, &str); 4] = [(0, "北京"), (1, "Berlin"), (2, "Lisbon"), (3, "Oslo")];
@@ -152,7 +155,7 @@ impl App for Everything {
             });
         });
         ui.container(Style::column().p(16.0).gap(10.0).w_fill()).children(|ui| {
-            ui.heading("你好，CPUI");
+            ui.heading("你好，CPUI").letter_spacing(0.5);
             // Punctuation fonts decided from the text around them.
             ui.text("他说“你好”。");
             ui.text("中文——English “引用”");
@@ -187,13 +190,27 @@ impl App for Everything {
                     path.item("主页");
                     path.current("设置");
                 });
+                ui.steps(1).children(|steps| {
+                    steps.item("账户");
+                    steps.item("资料").description("姓名和头像");
+                });
+                ui.description_list().children(|list| {
+                    list.item("状态").text("已发货");
+                    list.item("次数").text(self.count);
+                });
                 ui.spacer();
             });
             let t = ui.theme();
             let opened = ui.local("opened", || 0u32);
             ui.local_mut("opened", || 0u32, |n| *n = opened);
-            let card =
-                ui.row().p(8).rounded_md().bordered().overflow_hidden().hover(|s| s.bg(t.muted));
+            let card = ui
+                .row()
+                .p(8)
+                .rounded_md()
+                .bordered()
+                .box_shadow(BoxShadow::new(6, t.shadow).offset(3, 1).spread(-1))
+                .overflow_hidden()
+                .hover(|s| s.bg(t.muted));
             card.focus_within(|s| s.ring(3, t.ring)).children(|ui| {
                 ui.row().px(4).rounded_sm().bg(t.muted).overflow_hidden().children(|ui| {
                     ui.text("悬停时变色");
@@ -220,7 +237,10 @@ impl App for Everything {
             cities.disabled_options(&[CITIES[1].0]);
             let mut closed = None;
             ui.tabs(&mut self.city, &CITIES).closable(&mut closed);
+            ui.badge("Design").success().closable().closed();
             ui.time_input(&mut self.time);
+            ui.number_input(&mut self.amount, 0..=100);
+            ui.text_input(&mut self.secret).password();
         });
         ui.custom_area(7, Sizing::Fixed(200.0), Sizing::Fixed(80.0)).opaque();
         ui.scroll().style(Style::column().w_fill().h(120.0)).children(|ui| {
@@ -263,6 +283,7 @@ fn steady_frames_do_not_allocate() {
         selected: Some(2),
         picked: [2, 3].into_iter().collect(),
         sort: Some(cpui::Sort::descending(1)),
+        secret: "x".repeat(80),
         ..Everything::default()
     };
 
@@ -316,6 +337,44 @@ fn steady_frames_do_not_allocate() {
         allocations, 0,
         "{allocations} allocations in 16 frames after settling"
     );
+}
+
+/// More lines of text than the renderer keeps shaped at once.
+struct Lines(u32);
+
+impl App for Lines {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.0 += 1;
+        // A background that changes makes every frame draw all of the text.
+        let bg = Color::hex(if self.0.is_multiple_of(2) {
+            0xffffff
+        } else {
+            0xfefefe
+        });
+        ui.row().flex_wrap().w_fill().bg(bg).children(|ui| {
+            for i in 0..700 {
+                ui.text(format_args!("n{i}"));
+            }
+        });
+    }
+}
+
+#[test]
+fn drawing_more_lines_than_are_kept_shaped_does_not_allocate() {
+    let mut renderer = Offscreen::new(1600.0, 1200.0, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::light());
+    let mut app = Lines(0);
+    for _ in 0..8 {
+        ctx.frame(&mut renderer, &mut app);
+    }
+    ALLOCATIONS.with(|n| n.set(0));
+    COUNTING.with(|on| on.set(true));
+    for _ in 0..8 {
+        ctx.frame(&mut renderer, &mut app);
+    }
+    COUNTING.with(|on| on.set(false));
+    let allocations = ALLOCATIONS.with(Cell::get);
+    assert_eq!(allocations, 0, "{allocations} allocations in 8 frames");
 }
 
 /// A combobox with its list open on a typed query.
@@ -537,5 +596,67 @@ fn active_drag_motion_does_not_allocate() {
     assert_eq!(
         allocations, 0,
         "{allocations} allocations in 12 frames while dragging"
+    );
+}
+
+struct ScaledCanvas {
+    zoom: f32,
+    pan: (f32, f32),
+    gain: f32,
+    button: Rect,
+}
+
+impl App for ScaledCanvas {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.stack()
+            .fill()
+            .overflow_hidden()
+            .scale(self.zoom)
+            .translate(self.pan.0, self.pan.1)
+            .children(|ui| {
+                ui.card().absolute().left(20).top(20).w(200).gap(8).children(|ui| {
+                    ui.heading("Node");
+                    ui.slider(&mut self.gain, 0.0..=1.0);
+                    self.button = ui.button("Run").response().rect();
+                });
+            });
+    }
+}
+
+#[test]
+fn a_transformed_subtree_does_not_allocate() {
+    translations();
+    let mut renderer = Offscreen::new(400.0, 300.0, 2.0).unwrap();
+    let mut ctx = Context::new(Theme {
+        motion: 0.0,
+        ..Theme::light()
+    });
+    let mut app = ScaledCanvas {
+        zoom: 0.5,
+        pan: (40.0, 20.0),
+        gain: 0.5,
+        button: Rect::new(0.0, 0.0, 0.0, 0.0),
+    };
+    for _ in 0..3 {
+        ctx.frame(&mut renderer, &mut app);
+    }
+    let hit = center(app.button);
+    let points = [hit, (10.0, 10.0)];
+    for at in points {
+        ctx.input.pointer = Some(at);
+        ctx.frame(&mut renderer, &mut app);
+    }
+
+    ALLOCATIONS.with(|n| n.set(0));
+    COUNTING.with(|on| on.set(true));
+    for i in 0..12 {
+        ctx.input.pointer = Some(points[i % points.len()]);
+        ctx.frame(&mut renderer, &mut app);
+    }
+    COUNTING.with(|on| on.set(false));
+    let allocations = ALLOCATIONS.with(Cell::get);
+    assert_eq!(
+        allocations, 0,
+        "{allocations} allocations in 12 frames with transformed subtree"
     );
 }

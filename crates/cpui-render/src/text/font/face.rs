@@ -12,6 +12,7 @@ use std::time::SystemTime;
 use skrifa::font::InstanceBuilder;
 use skrifa::font::attribute::Style;
 use skrifa::raw::FileRef;
+use skrifa::raw::TableProvider as _;
 use skrifa::raw::types::{F2Dot14, NameId};
 use skrifa::{Font, Tag};
 
@@ -58,6 +59,11 @@ impl Face {
     /// The size of the em square in font units.
     pub(crate) fn units_per_em(&self) -> f32 {
         f32::from(self.font.units_per_em())
+    }
+
+    /// The advance of `glyph` at `size` pixels, with the optical size `optical`.
+    pub(crate) fn advance(&self, optical: i16, glyph: u16, size: f32) -> f32 {
+        self.at(optical).glyph_metrics().h_advance(glyph.into()) * size / self.units_per_em()
     }
 
     /// Whether the face has an optical-size axis for [`Self::optical_size`] to set.
@@ -237,14 +243,33 @@ pub(crate) fn name(font: &Font, id: NameId) -> Option<String> {
     Some(name.name().chars().collect())
 }
 
+/// Every name `id` of `font`, in each language it is given in.
+#[cfg(any(not(target_vendor = "apple"), test))]
+pub(crate) fn names(font: &Font, id: NameId) -> Vec<String> {
+    let Some(name) = font.names().get(id) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for localized in name.iter() {
+        let text: String = localized.name().chars().collect();
+        let text = text.trim();
+        if !text.is_empty() {
+            found.push(text.to_owned());
+        }
+    }
+    found
+}
+
 /// The typographic family name of `font`, which groups all weights, else its family name.
 pub(crate) fn family(font: &Font) -> Option<String> {
     name(font, NameId::TYPOGRAPHIC_FAMILY_NAME).or_else(|| name(font, NameId::FAMILY_NAME))
 }
 
+/// The limits of the `wght` axis, or `None` without one or when a damaged font reverses them.
 pub(super) fn weight_range(font: &Font) -> Option<(f32, f32)> {
     let axis = font.axes().get_by_tag(WGHT)?;
-    Some((axis.min_value(), axis.max_value()))
+    let (min, max) = (axis.min_value(), axis.max_value());
+    (min <= max).then_some((min, max))
 }
 
 /// Returns the widening that makes up the part of `wanted` the font did not reach.
@@ -316,6 +341,19 @@ pub(crate) struct Selected {
     /// The glyphs live only in `SYSTEM_GLYPH_TABLE` (the `hvgl` table), so the system must provide
     /// the outlines.
     pub system: bool,
+}
+
+/// Returns whether the font `file` names opens and draws emoji in color: it has color glyphs
+/// (`COLR`, `CBDT` or `sbix`) and `😀` or, as a font of flags alone does, a regional indicator.
+pub(super) fn is_color_emoji(file: &FontFile) -> bool {
+    let data = load(&file.path);
+    let selected = data.and_then(|data| select(&data, file.postscript.as_deref(), file.index));
+    selected.is_some_and(|selected| {
+        let font = &selected.font;
+        let tables = font.tables();
+        (tables.colr().is_ok() || tables.cbdt().is_ok() || tables.sbix().is_ok())
+            && ['😀', '\u{1f1e6}'].into_iter().any(|c| glyph(font, c) != 0)
+    })
 }
 
 /// Returns whether the font `file` names opens and has `c`.

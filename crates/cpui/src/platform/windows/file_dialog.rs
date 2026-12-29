@@ -1,4 +1,4 @@
-//! Windows file dialogs: `GetOpenFileNameW`, `GetSaveFileNameW` and `SHBrowseForFolderW`, run on a
+//! Windows file dialogs: `GetOpenFileNameW`, `IFileSaveDialog` and `SHBrowseForFolderW`, run on a
 //! separate thread.
 //!
 //! A dialog owner on another thread would attach the two input queues and make the UI event loop
@@ -9,14 +9,22 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use windows::Win32::Foundation::ERROR_CANCELLED;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileSaveDialog,
+    IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+};
+use windows::core::{HRESULT, PCWSTR};
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
-    OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    CommDlgExtendedError, GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::{
@@ -30,11 +38,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-use crate::file_dialog::{FileDialog, FileDialogKind};
+use crate::file_dialog::{FileDialog, FileDialogKind, FileFilter};
 use crate::platform::Done;
 
-/// UTF-16 units for the selected paths; a multiple selection holds all names.
+/// UTF-16 units for the selected path.
 const BUFFER: usize = 32 * 1024;
+/// UTF-16 units for a multiple selection, which holds all names. The system refuses a selection
+/// that does not fit.
+const MANY_BUFFER: usize = 1024 * 1024;
 /// In UTF-16 units.
 const MAX_PATH: usize = 260;
 
@@ -54,7 +65,8 @@ pub(crate) fn show(window: &Window, dialog: FileDialog, done: Done) {
         let hwnd = owner.as_ref().map_or(std::ptr::null_mut(), |o| o.owner);
         let paths = match dialog.kind {
             FileDialogKind::OpenFolder => folder(hwnd, &dialog),
-            _ => file(hwnd, &dialog),
+            FileDialogKind::SaveFile => save(hwnd, &dialog),
+            _ => open(hwnd, &dialog),
         };
         drop(owner);
         done(paths);
@@ -162,21 +174,102 @@ unsafe extern "system" fn raise_visible(hwnd: HWND, _: LPARAM) -> BOOL {
     0
 }
 
+/// The text a file type shows, and its patterns: `name (*.a;*.b)` and `*.a;*.b`.
+fn file_type(filter: &FileFilter) -> (String, String) {
+    let patterns: Vec<String> = filter.extensions.iter().map(|e| format!("*.{e}")).collect();
+    let patterns = patterns.join(";");
+    (format!("{} ({patterns})", filter.name), patterns)
+}
+
 /// `name\0*.a;*.b\0` pairs, ending with an extra NUL.
 fn filter(dialog: &FileDialog) -> Vec<u16> {
     let mut text = String::new();
-    for f in &dialog.filters {
-        let patterns: Vec<String> = f.extensions.iter().map(|e| format!("*.{e}")).collect();
-        let patterns = patterns.join(";");
-        text.push_str(&format!("{} ({patterns})\0{patterns}\0", f.name));
+    for (name, patterns) in dialog.filters.iter().map(file_type) {
+        text.push_str(&format!("{name}\0{patterns}\0"));
     }
     wide(text)
 }
 
-fn file(owner: HWND, dialog: &FileDialog) -> Option<Vec<PathBuf>> {
-    let save = dialog.kind == FileDialogKind::SaveFile;
+fn save(owner: HWND, dialog: &FileDialog) -> Option<Vec<PathBuf>> {
+    // SAFETY: initializes COM on this thread, and ends it once `ask_save` and its error, which may
+    // hold an object too, have let go of theirs.
+    let result = unsafe {
+        let com = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+        let result = ask_save(owner, dialog).map_err(|e| e.code());
+        if com {
+            CoUninitialize();
+        }
+        result
+    };
+    match result {
+        Ok(path) => Some(vec![path]),
+        Err(code) if code == HRESULT::from_win32(ERROR_CANCELLED.0) => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
+/// Shows the save dialog. It adds the extension of the chosen file type to a name without one
+/// before it asks whether to replace a file.
+///
+/// # Safety
+///
+/// COM must be initialized on this thread.
+unsafe fn ask_save(owner: HWND, dialog: &FileDialog) -> windows::core::Result<PathBuf> {
+    let types: Vec<_> = (dialog.filters.iter().map(file_type))
+        .map(|(name, patterns)| (wide(name), wide(patterns)))
+        .collect();
+    let specs: Vec<_> = (types.iter())
+        .map(|(name, patterns)| COMDLG_FILTERSPEC {
+            pszName: PCWSTR(name.as_ptr()),
+            pszSpec: PCWSTR(patterns.as_ptr()),
+        })
+        .collect();
+    let extension = (dialog.filters.first().and_then(|f| f.extensions.first()))
+        .filter(|e| !e.contains(['*', '?', '.']))
+        .map(wide);
+    let name = dialog.file_name.as_ref().map(wide);
+    let title = dialog.title.as_ref().map(wide);
+    // The shell parses a full path with backslashes.
+    let directory = (dialog.directory.as_ref())
+        .and_then(|directory| std::path::absolute(directory).ok())
+        .map(wide);
+    // SAFETY: the strings are NUL-terminated and live through the calls, and the returned path is
+    // freed once, after it is copied.
+    unsafe {
+        let panel: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+        let options =
+            FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM;
+        panel.SetOptions(options)?;
+        // What the system does not take, such as a folder that is gone, is left out.
+        if !specs.is_empty() {
+            let _ = panel.SetFileTypes(&specs);
+        }
+        if let Some(extension) = &extension {
+            let _ = panel.SetDefaultExtension(PCWSTR(extension.as_ptr()));
+        }
+        if let Some(name) = &name {
+            let _ = panel.SetFileName(PCWSTR(name.as_ptr()));
+        }
+        if let Some(title) = &title {
+            let _ = panel.SetTitle(PCWSTR(title.as_ptr()));
+        }
+        if let Some(directory) = &directory
+            && let Ok(item) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(directory.as_ptr()), None)
+        {
+            let _ = panel.SetFolder(&item);
+        }
+        panel.Show(Some(windows::Win32::Foundation::HWND(owner)))?;
+        let path = panel.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let chosen = PathBuf::from(OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(path.0.cast());
+        Ok(chosen)
+    }
+}
+
+fn open(owner: HWND, dialog: &FileDialog) -> Option<Vec<PathBuf>> {
     let many = dialog.kind == FileDialogKind::OpenFiles;
-    let mut buffer = vec![0u16; BUFFER];
+    let mut buffer = vec![0u16; if many { MANY_BUFFER } else { BUFFER }];
     if let Some(name) = &dialog.file_name {
         let name: Vec<u16> = name.encode_utf16().take(BUFFER - 1).collect();
         buffer[..name.len()].copy_from_slice(&name);
@@ -184,18 +277,13 @@ fn file(owner: HWND, dialog: &FileDialog) -> Option<Vec<PathBuf>> {
     let filter = filter(dialog);
     let title = dialog.title.as_ref().map(wide);
     let directory = dialog.directory.as_ref().map(wide);
-    let mut flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
-    flags |= if save {
-        OFN_OVERWRITEPROMPT
-    } else {
-        OFN_FILEMUSTEXIST
-    };
+    let mut flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
     if many {
         flags |= OFN_ALLOWMULTISELECT;
     }
     // SAFETY: a zeroed struct is a valid initial value; strings and buffers are valid for the call,
     // with true lengths.
-    let chosen = unsafe {
+    let (chosen, file_offset) = unsafe {
         let mut options: OPENFILENAMEW = std::mem::zeroed();
         options.lStructSize = size_of::<OPENFILENAMEW>() as u32;
         options.hwndOwner = owner;
@@ -204,20 +292,17 @@ fn file(owner: HWND, dialog: &FileDialog) -> Option<Vec<PathBuf>> {
             options.nFilterIndex = 1;
         }
         options.lpstrFile = buffer.as_mut_ptr();
-        options.nMaxFile = BUFFER as u32;
+        options.nMaxFile = buffer.len() as u32;
         options.lpstrTitle = title.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
         options.lpstrInitialDir = directory.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
         options.Flags = flags;
-        if save {
-            GetSaveFileNameW(&mut options)
-        } else {
-            GetOpenFileNameW(&mut options)
-        }
+        let chosen = GetOpenFileNameW(&mut options);
+        (chosen, options.nFileOffset)
     };
     match chosen {
         0 if cancelled() => Some(Vec::new()),
         0 => None,
-        _ => Some(selected(&buffer)),
+        _ => Some(selected(&buffer, many, file_offset)),
     }
 }
 
@@ -227,9 +312,25 @@ fn cancelled() -> bool {
     unsafe { CommDlgExtendedError() == 0 }
 }
 
-/// Paths in the buffer: one full path, or a folder followed by file names, NUL-separated and ending
-/// with two NULs.
-fn selected(buffer: &[u16]) -> Vec<PathBuf> {
+/// Paths in the buffer: one full path, or with `many`, a folder followed by file names,
+/// NUL-separated and ending with two NULs.
+///
+/// Windows writes the rest of the buffer only for a multiple selection. A single path ends at the
+/// first NUL and keeps whatever the dialog's `file_name` left after it, so those parts are not
+/// names. `file_offset` is `nFileOffset`, where the name starts in a path: a multiple selection
+/// ends its folder with a NUL right there instead.
+fn selected(buffer: &[u16], many: bool, file_offset: u16) -> Vec<PathBuf> {
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let folder = many
+        && usize::from(file_offset) > 0
+        && buffer.get(usize::from(file_offset) - 1) == Some(&0);
+    if !folder {
+        return if end == 0 {
+            Vec::new()
+        } else {
+            vec![PathBuf::from(OsString::from_wide(&buffer[..end]))]
+        };
+    }
     let parts: Vec<PathBuf> = buffer
         .split(|&c| c == 0)
         .take_while(|part| !part.is_empty())
@@ -242,7 +343,6 @@ fn selected(buffer: &[u16]) -> Vec<PathBuf> {
         _ => parts,
     }
 }
-
 /// Selects the folder in `lpdata` on open.
 unsafe extern "system" fn select_initial(
     window: HWND,
@@ -287,5 +387,66 @@ fn folder(owner: HWND, dialog: &FileDialog) -> Option<Vec<PathBuf>> {
             true => vec![PathBuf::from(OsString::from_wide(&path[..length]))],
             false => Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    /// The buffer Windows leaves when `chosen` is shorter than the prefill: `chosen`, a NUL, then
+    /// the rest of the prefill still in the buffer.
+    fn buffer(chosen: &str, prefilled: &str) -> Vec<u16> {
+        let (chosen, mut buffer) = (utf16(chosen), utf16(prefilled));
+        buffer[..chosen.len()].copy_from_slice(&chosen);
+        buffer[chosen.len()] = 0;
+        buffer
+    }
+
+    #[test]
+    fn a_shorter_save_path_keeps_no_tail_of_the_prefilled_name() {
+        let chosen = "C:\\work\\invoice.pdf";
+        let prefilled = "C:\\work\\031002300111_58923412_invoice.pdf";
+        let buffer = buffer(chosen, prefilled);
+        // The name from before is still there, past the NUL that ends the chosen path.
+        assert!(buffer[chosen.len() + 1..].iter().any(|&c| c != 0));
+        assert_eq!(selected(&buffer, false, 0), [PathBuf::from(chosen)]);
+    }
+
+    #[test]
+    fn one_file_picked_in_a_multiple_dialog_is_one_path() {
+        let mut buffer = utf16("C:\\work\\invoice.pdf");
+        buffer.extend([0, 0]);
+        // Where the name starts, as `nFileOffset` gives it, with a `\` before it rather than a NUL.
+        let paths = selected(&buffer, true, 8);
+        assert_eq!(paths, [PathBuf::from("C:\\work\\invoice.pdf")]);
+    }
+
+    #[test]
+    fn several_files_picked_join_their_folder() {
+        let mut buffer = utf16("C:\\work");
+        buffer.push(0);
+        buffer.extend(utf16("a.pdf"));
+        buffer.push(0);
+        buffer.extend(utf16("b.pdf"));
+        buffer.extend([0, 0]);
+        // Past the folder's NUL, where the first name starts.
+        let paths = selected(&buffer, true, 8);
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("C:\\work\\a.pdf"),
+                PathBuf::from("C:\\work\\b.pdf")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_buffer_with_nothing_chosen_has_no_paths() {
+        assert!(selected(&[0, 0], true, 0).is_empty());
     }
 }

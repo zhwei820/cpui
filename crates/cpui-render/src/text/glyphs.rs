@@ -18,18 +18,22 @@ use crate::cache::{FastMap, Generations};
 use crate::text::antialias::{DesktopTextSettings, LcdFilter, Raster, Rendering, SubpixelOrder};
 use crate::text::antialias::{subpixel_mask, threshold};
 use crate::text::font::{Face, Fonts};
-use crate::text::line::{LineCache, LineCluster, ShapedLine, needs_shaping};
+use crate::text::line::{Direction, LineCache, LineCluster, ShapedLine, needs_line};
 use crate::text::punctuation::{PunctuationContext, contextual};
 use crate::text::shaper::{Settings, Shaper};
 use crate::text::squeeze::{self, Blank, Mark};
-use crate::text::system_outline::GlyphPath;
+use crate::text::system_outline::{GlyphPath, Shape};
 use crate::text::{BOLD_RATIO, FontStyle, Metrics, OBLIQUE_DEGREES, fontconfig};
 
-/// Soft limit of one glyph cache generation, in bytes.
+/// Soft limit of one glyph cache generation at 1× scale, in bytes.
 ///
 /// The two generations swap at frame start. A frame needing more (dense CJK) keeps all of it, up
-/// to four times this per generation.
+/// to four times this per generation. Higher display scales raise the limit up to
+/// [`MAX_GLYPH_CACHE_BYTES`].
 pub(crate) const GLYPH_CACHE_BYTES: usize = 2 << 20;
+
+/// Ceiling for one glyph cache generation at high DPI (e.g. 2× 4K with CJK).
+const MAX_GLYPH_CACHE_BYTES: usize = 4 << 20;
 
 /// Maximum advance cache entries; cleared when full.
 pub(crate) const ADVANCE_CACHE_ENTRIES: usize = 1 << 16;
@@ -48,10 +52,17 @@ pub(crate) struct GlyphKey {
     pub(crate) subpixel: u8,
     /// Synthesized italic: slanted upright glyphs.
     pub(crate) oblique: bool,
-    /// Synthesized weight: strokes widened by this many hundreds of weight units.
+    /// Synthesized weight: strokes widened by this many tens of weight units.
     pub(crate) widen: u8,
     /// Synthesized narrowing: this many sixteenths taken off the width, at most [`MAX_SQUEEZE`].
     pub(crate) squeeze: u8,
+    /// Stretched or narrowed horizontally until its advance is this many pixels; 0 leaves it.
+    /// Joined lines and blocks use it to fill their cell exactly.
+    pub(crate) fit: u16,
+    /// Stretched or narrowed vertically until its line box is this many pixels tall, with its
+    /// origin at the top of that box instead of on the baseline; 0 leaves it. Joined lines and
+    /// blocks use it to fill their row exactly.
+    pub(crate) fit_y: u16,
     /// Coverage mapped for a dark background (see [`GlyphCache::get`]).
     pub(crate) dark: bool,
     pub(crate) raster: Raster,
@@ -104,13 +115,21 @@ pub(crate) struct GlyphCache {
     pub(crate) hinting: bool,
     /// Outline scalers, hinted ones kept for their programs.
     scalers: Scalers,
-    /// Each generation is limited to [`GLYPH_CACHE_BYTES`].
+    /// Each generation is limited to [`GLYPH_CACHE_BYTES`] (scaled up with display DPI).
     glyphs: Generations<(GlyphKey, i16), Glyph>,
+    glyph_cap: usize,
     /// (slot, glyph, size × 4) to advance in logical pixels.
     pub(crate) advances: FastMap<(u8, u16, u32), f32>,
+    /// (slot, optical, features, character) to the glyph its kind's OpenType features draw it
+    /// as, or 0 when they leave it to the character map.
+    feature_glyphs: FastMap<(u8, i16, u16, char), u16>,
     pub(crate) shaper: Shaper,
     /// Shaped lines of complex text; see [`crate::text::line`].
     pub(crate) lines: LineCache,
+    /// Embedding levels of the paragraphs rows of text were shaped in.
+    pub(crate) bidi: crate::text::bidi::Bidi,
+    /// The levels of the row being shaped, kept to shape the next one without allocating.
+    pub(crate) row_levels: Vec<unicode_bidi::Level>,
     /// Shaped emoji sequences in new and old generations, at the last optical size used.
     sequences: [SequenceCache; 2],
     /// Cached because measuring [`heights`] may read outlines.
@@ -125,6 +144,8 @@ pub(crate) struct GlyphCache {
     last_text: LastText,
     /// Defaults for the system's settings; see [`GlyphCache::set_desktop`].
     desktop: DesktopTextSettings,
+    /// Optional `ClearType` contrast (`1000..=2200`); see [`GlyphCache::set_contrast`].
+    contrast: Option<u16>,
     /// (slot, size × 4) to the system's settings for drawing it, the last one apart.
     renderings: FastMap<(u8, u32), Rendering>,
     last_rendering: Option<((u8, u32), Rendering)>,
@@ -201,7 +222,7 @@ pub(crate) struct Resolved {
     pub(crate) advance: f32,
     /// Font advance before synthesized widening, in logical pixels.
     pub(crate) font_advance: f32,
-    /// Hundreds of weight units asked for that the font lacks: strokes are widened by them.
+    /// Tens of weight units asked for that the font lacks: strokes are widened by them.
     pub(crate) widen: u8,
 }
 
@@ -219,9 +240,13 @@ impl GlyphCache {
             hinting: HINTING,
             scalers: Scalers::default(),
             glyphs: Generations::per_frame(GLYPH_CACHE_BYTES),
+            glyph_cap: GLYPH_CACHE_BYTES,
             advances: FastMap::default(),
+            feature_glyphs: FastMap::default(),
             shaper: Shaper::default(),
             lines: Default::default(),
+            bidi: Default::default(),
+            row_levels: Vec::new(),
             sequences: Default::default(),
             metrics: RefCell::default(),
             blanks: FastMap::default(),
@@ -229,6 +254,7 @@ impl GlyphCache {
             opticals: FastMap::default(),
             last_text: LastText::default(),
             desktop: DesktopTextSettings::default(),
+            contrast: None,
             renderings: FastMap::default(),
             last_rendering: None,
             grid_fits: FastMap::default(),
@@ -244,6 +270,7 @@ impl GlyphCache {
         self.shaper = Shaper::default();
         self.glyphs.clear();
         self.advances = FastMap::default();
+        self.feature_glyphs = FastMap::default();
         self.lines = LineCache::default();
         self.sequences = Default::default();
         self.metrics.borrow_mut().clear();
@@ -257,13 +284,13 @@ impl GlyphCache {
         self.last_grid_fit = None;
     }
 
-    /// Returns the sequence `unit` shaped by the emoji font, cached.
+    /// Returns the sequence `unit` shaped by its emoji font (see [`Fonts::emoji_face`]), cached.
     ///
     /// `None`, to draw per character, if it has text presentation (see
     /// [`sequence::presents_as_emoji`]), there is no emoji font or it lacks the first character.
     /// Without a composed glyph the result has several glyphs side by side.
     pub(crate) fn shaped(&mut self, size: f32, unit: &str) -> Option<Rc<Shaped>> {
-        let emoji = self.fonts.emoji_face().map(|(slot, _)| slot);
+        let emoji = self.fonts.emoji_face(unit).map(|(slot, _)| slot);
         let optical = emoji.map_or(0, |slot| self.optical(slot, size));
         if let Some((_, found)) = self.sequences[0].get(unit).filter(|(at, _)| *at == optical) {
             return found.clone();
@@ -284,7 +311,7 @@ impl GlyphCache {
     }
 
     fn shape(&mut self, unit: &str, optical: i16) -> Option<Shaped> {
-        let (slot, face) = self.fonts.emoji_face()?;
+        let (slot, face) = self.fonts.emoji_face(unit)?;
         if face.glyph(unit.chars().next()?) == 0 {
             return None;
         }
@@ -297,13 +324,14 @@ impl GlyphCache {
             ligatures: true,
             tabular: false,
             kerning: true,
+            features: 0,
         };
         // In units of the font size.
         let scale = 1.0 / face.units_per_em();
         let shaper = &mut self.shaper;
         let mut shape = |text: &str| {
             let mut glyphs = Vec::new();
-            shaper.shape(&font, settings, text, scale, |_, shaped| {
+            shaper.shape(&font, settings, &[], text, scale, |_, shaped| {
                 glyphs.extend_from_slice(shaped)
             });
             // Some fonts leave empty zero-width glyphs for selectors and joiners.
@@ -343,6 +371,19 @@ impl GlyphCache {
         self.measure_in((kind, style, size), text, 0..text.len())
     }
 
+    pub(crate) fn measure_line(
+        &mut self,
+        (kind, style, size): (FontKind, FontStyle, f32),
+        text: &str,
+        dir: Direction,
+    ) -> f32 {
+        if needs_line(text, style, dir) {
+            self.line(kind, style, size, text, Some(dir)).width
+        } else {
+            self.measure(kind, style, size, text)
+        }
+    }
+
     pub(crate) fn measure_in(
         &mut self,
         face: (FontKind, FontStyle, f32),
@@ -376,8 +417,8 @@ impl GlyphCache {
             last.line.clone()
         } else {
             // A slice needs shaping only where all of `text` does.
-            let line =
-                needs_shaping(text, face.1).then(|| self.line_in(face, text, (text, 0), None));
+            let line = needs_line(text, face.1, Direction::Ltr)
+                .then(|| self.line_in(face, text, (text, 0), None));
             let last = &mut self.last_text;
             last.text.clear();
             last.text.push_str(text);
@@ -392,7 +433,7 @@ impl GlyphCache {
             return Some(RangeLine::Alone(whole));
         }
         let slice = &text[range.clone()];
-        if !needs_shaping(slice, face.1) {
+        if !needs_line(slice, face.1, Direction::Ltr) {
             return None;
         }
         Some(RangeLine::Alone(self.line_in(
@@ -570,6 +611,18 @@ impl GlyphCache {
     pub(crate) fn new_frame(&mut self) {
         self.glyphs.new_frame();
         self.lines.new_frame();
+        self.bidi.new_frame();
+    }
+
+    /// Scales the per-generation glyph cache budget up with display `scale` (area grows as
+    /// `scale²`), capped at [`MAX_GLYPH_CACHE_BYTES`].
+    pub(crate) fn note_scale(&mut self, scale: f32) {
+        let factor = (scale * scale).clamp(1.0, 4.0);
+        let target = ((GLYPH_CACHE_BYTES as f32 * factor) as usize).min(MAX_GLYPH_CACHE_BYTES);
+        if target > self.glyph_cap {
+            self.glyph_cap = target;
+            self.glyphs.set_cap(target);
+        }
     }
 
     /// Returns the metrics of `kind` at `size` logical pixels; see
@@ -593,12 +646,12 @@ impl GlyphCache {
         let face = self.fonts.primary_face(kind).expect("the primary font is always loaded");
         let font = face.at(face.optical_size(size));
         let scale = size / face.units_per_em();
-        let line = font.metrics().h_line().unwrap_or_default();
+        let (ascent, descent) = line_box(&font);
         let cell = font.glyph_metrics().h_advance(GlyphId::new(face.glyph('0').into())) * scale;
         let (x_height, cap_height) = heights(&font, size);
         Metrics {
-            ascent: line.ascender.to_f32() * scale,
-            descent: -line.descender.to_f32() * scale,
+            ascent: ascent * scale,
+            descent: descent * scale,
             cell,
             x_height,
             cap_height,
@@ -619,6 +672,7 @@ impl GlyphCache {
             && !self.fonts.monospaced(kind)
             && let Some(found) = context.glyph(&mut self.fonts, (kind, style), at, c)
         {
+            let found = self.feature_glyph_of(kind, size, c, found);
             return self.glyph_advance(size, c, found);
         }
         self.lookup_styled(kind, style, size, c)
@@ -641,7 +695,63 @@ impl GlyphCache {
             let (slot, glyph) = self.fonts.resolve(kind, style.italic, c);
             (slot, glyph, 0)
         };
+        let found = self.feature_glyph_of(kind, size, c, found);
         self.glyph_advance(size, c, found)
+    }
+
+    /// Resolves `found` through the OpenType features of `kind`, if they substitute a glyph for
+    /// `c` alone.
+    fn feature_glyph_of(
+        &mut self,
+        kind: FontKind,
+        size: f32,
+        c: char,
+        (slot, glyph, widen): (u8, u16, u8),
+    ) -> (u8, u16, u8) {
+        let features = self.fonts.feature_id(kind);
+        if features == 0 {
+            return (slot, glyph, widen);
+        }
+        let optical = self.optical(slot, size);
+        let key = (slot, optical, features, c);
+        let shaped = match self.feature_glyphs.get(&key) {
+            Some(&shaped) => shaped,
+            None => {
+                let shaped = self.shape_single(slot, optical, features, c).unwrap_or(0);
+                self.feature_glyphs.insert(key, shaped);
+                shaped
+            }
+        };
+        let glyph = if shaped == 0 { glyph } else { shaped };
+        (slot, glyph, widen)
+    }
+
+    /// Returns the glyph `c` is shaped to when its kind's features replace it with a single glyph,
+    /// `None` when they do not.
+    fn shape_single(&mut self, slot: u8, optical: i16, features: u16, c: char) -> Option<u16> {
+        let fonts = &self.fonts;
+        let font = fonts.face(slot)?.at(optical);
+        let settings = Settings {
+            slot,
+            optical,
+            script: crate::text::unicode::script(c),
+            rtl: false,
+            ligatures: false,
+            tabular: false,
+            kerning: false,
+            features,
+        };
+        let extra = fonts.feature_list(features);
+        let mut text = [0u8; 4];
+        let text = c.encode_utf8(&mut text);
+        let (mut glyph, mut count) = (0u16, 0usize);
+        self.shaper.shape(&font, settings, extra, text, 1.0, |_, shaped| {
+            count += shaped.len();
+            if let Some(&(id, ..)) = shaped.first() {
+                glyph = id;
+            }
+        });
+        (count == 1 && glyph != 0).then_some(glyph)
     }
 
     fn glyph_advance(
@@ -660,10 +770,8 @@ impl GlyphCache {
             Some(&known) => known,
             None => {
                 let optical = self.optical(slot, size);
-                let advance = self.fonts.face(slot).map_or(0.0, |face| {
-                    let advance = face.at(optical).glyph_metrics().h_advance(glyph.into());
-                    advance * size / face.units_per_em()
-                });
+                let advance =
+                    self.fonts.face(slot).map_or(0.0, |face| face.advance(optical, glyph, size));
                 self.advances.insert(key, advance);
                 advance
             }
@@ -711,6 +819,22 @@ impl GlyphCache {
         self.renderings.clear();
         self.last_rendering = None;
         true
+    }
+
+    /// Sets the text contrast override (`1000..=2200`, or `None` for the default); returns
+    /// whether it changed.
+    pub(crate) fn set_contrast(&mut self, contrast: Option<u16>) -> bool {
+        let contrast = contrast.map(|c| c.clamp(1000, 2200));
+        if contrast == self.contrast {
+            return false;
+        }
+        self.contrast = contrast;
+        self.glyphs.clear();
+        true
+    }
+
+    pub(crate) fn contrast(&self) -> Option<u16> {
+        self.contrast
     }
 
     /// The system's settings for drawing `slot` at `quarters`, cached.
@@ -811,10 +935,10 @@ impl GlyphCache {
     }
 }
 
-/// Returns the stroke widening, as a share of the font size, that stands for `hundreds` of
-/// weight units.
-pub(crate) fn widening(hundreds: u8) -> f32 {
-    f32::from(hundreds) * BOLD_RATIO / 3.0
+/// Returns the stroke widening, as a share of the font size, that stands for `tens` of weight
+/// units.
+pub(crate) fn widening(tens: u8) -> f32 {
+    f32::from(tens) * BOLD_RATIO / 30.0
 }
 
 /// Whether a font's `gasp` table asks for grid fitting at `ppem` in antialiased text, as each
@@ -863,11 +987,17 @@ pub(crate) fn heights(font: &Font, size: f32) -> (f32, f32) {
 #[derive(Default)]
 struct Scalers(Vec<(ScalerKey, ScalerFont)>);
 
+/// The ascent and descent of `font`'s line box in font units, both positive upwards and downwards.
+fn line_box(font: &Font) -> (f32, f32) {
+    let line = font.metrics().h_line().unwrap_or_default();
+    (line.ascender.to_f32(), -line.descender.to_f32())
+}
+
 /// Slot, optical-size coordinate, pixels per em and whether hinted.
 type ScalerKey = (u8, i16, u32, bool);
 
-/// Maximum scalers kept.
-const SCALERS: usize = 8;
+/// Maximum scalers kept: covers UI, monospace and CJK fallbacks across weights and sizes.
+const SCALERS: usize = 24;
 
 impl Scalers {
     /// The scaler of `font`, in `slot` at `optical`, at `ppem` pixels per em.
@@ -944,9 +1074,36 @@ fn rasterize_mask(
         true => OBLIQUE_DEGREES.to_radians().tan(),
         false => 0.0,
     };
-    let squeeze = 1.0 - f32::from(key.squeeze) / 16.0;
+    let squeeze = match key.fit {
+        0 => 1.0 - f32::from(key.squeeze) / 16.0,
+        fit => match face.advance(optical, key.glyph, size_px) {
+            advance if advance > 0.0 => f32::from(fit) / advance,
+            _ => 1.0,
+        },
+    };
+    // Scales the line box to the row, then hangs the glyph from its top.
+    let (stretch, rise) = match key.fit_y {
+        0 => (1.0, 0.0),
+        fit_y => {
+            let (ascent, descent) = line_box(&face.at(optical));
+            let tall = (ascent + descent) * size_px / face.units_per_em();
+            match tall > 0.0 {
+                true => (
+                    f32::from(fit_y) / tall,
+                    -f32::from(fit_y) * ascent / (ascent + descent),
+                ),
+                false => (1.0, 0.0),
+            }
+        }
+    };
+    let shape = Shape {
+        slant,
+        squeeze,
+        stretch,
+        rise,
+    };
     if let Some(system) = &face.system {
-        let mask = system.fill(key.glyph, size_px, dx, (slant, squeeze), widen)?;
+        let mask = system.fill(key.glyph, size_px, dx, shape, widen)?;
         return Some(Glyph {
             width: mask.width as u16,
             height: mask.height as u16,
@@ -957,15 +1114,18 @@ fn rasterize_mask(
         });
     }
     let font = face.at(optical);
-    if let Some(glyph) = crate::text::color::glyph(&font, key.glyph, size_px, dx, slant) {
+    if let Some(mut glyph) = crate::text::color::glyph(&font, key.glyph, size_px, dx, slant) {
+        // A bitmap is not stretched, but still hangs from the row's top.
+        glyph.top = glyph.top.saturating_add(rise.round() as i16);
         return Some(glyph);
     }
     let scaler = scalers.get(&font, (key.slot, optical), size_px, key.hinted);
     let mut path = outline(scaler, key.glyph)?;
     // Narrowed, then slanted, so the lean stays; both before widening, so strokes keep their width.
-    if slant != 0.0 || squeeze != 1.0 {
+    if shape != Shape::UPRIGHT {
         for point in &mut path.points {
-            point.x = point.x * squeeze + point.y * slant;
+            point.x = point.x * shape.squeeze + point.y * shape.slant;
+            point.y = point.y * shape.stretch + shape.rise;
         }
     }
     if let Raster::Subpixel(order, filter) = key.raster {

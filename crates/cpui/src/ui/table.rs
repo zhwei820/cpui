@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt::Display;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 use cpui_render::Rect;
 
@@ -14,7 +14,6 @@ use crate::context::{across, scroll_px};
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::{CursorIcon, Key, KeySet};
-use crate::layout::Side;
 use crate::style::{Align, Length, Sizing, Style};
 
 /// A table column's sort direction.
@@ -456,10 +455,13 @@ pub struct Table<'u, 'a> {
     sort: Option<&'u mut Option<Sort>>,
     column_widths: Option<&'u mut Vec<f32>>,
     setup: ScrollSetup,
+    empty: Range<u32>,
 }
 
 /// Tallest table that fits its rows, in logical pixels at a text scale of 1; a longer one scrolls.
 const MAX_HEIGHT: f32 = 240.0;
+/// Height in rows of the body of a table that shows a text for having none.
+const EMPTY_ROWS: usize = 3;
 
 impl<'a> Ui<'a> {
     /// A table with the columns `columns` and `rows` rows.
@@ -495,6 +497,7 @@ impl<'a> Ui<'a> {
             sort: None,
             column_widths: None,
             setup: ScrollSetup::default(),
+            empty: 0..0,
         }
     }
 }
@@ -558,6 +561,25 @@ impl<'u, 'a> Table<'u, 'a> {
     /// ```
     pub fn h_fill(self) -> Self {
         self.h(Sizing::FILL)
+    }
+
+    /// Muted text in the middle of the body while there are no rows, such as when a filter
+    /// matches nothing.
+    ///
+    /// The header stays, and without a height set the body is three rows high then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # use cpui::TableColumn;
+    /// let columns = [TableColumn::new("Name")];
+    /// ui.table(&columns, 0).empty("No one by that name").show(|_, _| {});
+    /// # });
+    /// ```
+    pub fn empty(mut self, text: impl Display) -> Self {
+        self.empty = self.ui.push_text(text);
+        self
     }
 
     /// Sets when the table's scrollbar shows: by default while the pointer is over it and while
@@ -797,6 +819,7 @@ impl<'u, 'a> Table<'u, 'a> {
             sort,
             mut column_widths,
             setup,
+            empty,
         } = self;
         let theme = ui.ctx.theme;
         let table = ui.next_id(Kind::Table);
@@ -830,7 +853,7 @@ impl<'u, 'a> Table<'u, 'a> {
         }
         let (focused, ring) = ui.take_focus(table, keys);
         if focused && wide {
-            let step: f32 = (ui.ctx.input.keys.iter())
+            let step: f32 = (ui.ctx.input.widget_keys().iter())
                 .map(|key| match key {
                     Key::Left => -ACROSS_STEP,
                     Key::Right => ACROSS_STEP,
@@ -852,17 +875,24 @@ impl<'u, 'a> Table<'u, 'a> {
         let viewport = ui.ctx.scroll.get(&table).map(|state| state.viewport);
         let page = viewport.map_or(1, |h| ((h / row_height).floor() as usize).max(1));
         let (moved, mut activated, select_all) = match focused && rows > 0 {
-            true => navigate(&ui.ctx.input.keys, before, rows, page),
+            true => navigate(ui.ctx.input.widget_keys(), before, rows, page),
             false => (None, None, false),
         };
         // Shift selects from the anchor, the row last selected without Shift, to the target.
         let (shift, command) = (ui.ctx.input.shift, ui.ctx.input.command);
         let mut anchor = ui.local((table, "anchor"), || None::<usize>).filter(|&row| row < rows);
+        let seen = ui.local((table, "seen"), || None::<usize>);
+        if before != seen {
+            // The app chose the row.
+            anchor = before;
+        }
         let mut selection_changed = false;
         if let Some(set) = selection.as_deref_mut() {
-            let count = set.len();
-            set.retain(|&row| row < rows);
-            selection_changed |= set.len() != count;
+            // Rows that are gone are at the end: found without a walk of every selected row.
+            if set.last().is_some_and(|&last| last >= rows) {
+                set.split_off(&rows);
+                selection_changed = true;
+            }
             if let Some(row) = moved {
                 let from = if shift { anchor.unwrap_or(row) } else { row };
                 selection_changed |= select_range(set, from.min(row)..=from.max(row));
@@ -875,7 +905,6 @@ impl<'u, 'a> Table<'u, 'a> {
             }
         }
         let highlighted = moved.or(before);
-        let seen = ui.local((table, "seen"), || None::<usize>);
         let reveal = moved.or(highlighted.filter(|_| highlighted != seen));
         // Header, separator, rows, the frame's own edges, and room for a bar across that keeps
         // its own, or that has no rows to lie over.
@@ -884,7 +913,9 @@ impl<'u, 'a> Table<'u, 'a> {
             ..setup
         };
         let bar = across_bar.make_room(Style::default(), false, wide).padding.bottom;
-        let fitted = (rows + 1) as f32 * row_height + 3.0 + bar;
+        let empty = Some(empty).filter(|text| rows == 0 && !text.is_empty());
+        let body = if empty.is_some() { EMPTY_ROWS } else { rows };
+        let fitted = (body + 1) as f32 * row_height + 3.0 + bar;
         let tallest = ui.ctx.theme.taller_rows(MAX_HEIGHT);
         let height = height.unwrap_or(Sizing::Fixed(fitted.min(tallest)));
         let disabled = ui.disabled;
@@ -914,10 +945,8 @@ impl<'u, 'a> Table<'u, 'a> {
                 && let Some(state) = ui.ctx.scroll.get_mut(&table)
             {
                 let top = row as f32 * row_height;
-                let lowest = top + row_height - state.viewport;
-                // Align the top when the row is taller than the viewport. A fling or wheel glide
-                // would carry it off.
-                let offset = state.offset.max(lowest).min(top);
+                let offset = super::list::reveal(state.offset, state.viewport, top, row_height);
+                // A fling or wheel glide would carry it off.
                 if offset != state.offset {
                     state.offset = offset;
                     ui.ctx.stop_scrolling(table);
@@ -933,7 +962,8 @@ impl<'u, 'a> Table<'u, 'a> {
                 ..setup.make_room(Style::column().w_fill().h(row_height), true, false)
             };
             let band = ui.open(band, Content::Box);
-            ui.ctx.tree.nodes[band as usize].scroll = (scroll_px(offset, ui.ctx.scale), 0);
+            let scale = ui.effective_scale();
+            ui.ctx.tree.nodes[band as usize].scroll = (scroll_px(offset, scale), 0);
             ui.pan(band);
             ui.ctx.followers.push((table, band));
             let header = row_style.h(row_height).min_w(content);
@@ -951,6 +981,10 @@ impl<'u, 'a> Table<'u, 'a> {
                 stick_to_end: false,
                 sideways: Some((table, content_width(columns, &widths))),
             };
+            // The text lies over the list, which still scrolls the header across.
+            if empty.is_some() {
+                ui.open(Style::stack().fill(), Content::Box);
+            }
             ui.virtual_list(shown, list, setup, false, |ui, index| {
                 let id = ui.next_id(Kind::Row);
                 let hit = ui.respond(id);
@@ -1003,6 +1037,12 @@ impl<'u, 'a> Table<'u, 'a> {
                 let access = ui.describe(id, node, accesskit::Role::Row);
                 access.selected = Some(on);
             });
+            if let Some(text) = empty {
+                ui.open(Style::row().fill().center().px(COLUMN_GAP), Content::Box);
+                ui.text_from(text).muted().text_align(Align::Center);
+                ui.ctx.tree.close();
+                ui.ctx.tree.close();
+            }
         });
         ui.ctx.tree.close();
         match column_widths {
@@ -1153,7 +1193,7 @@ impl Ui<'_> {
     ) -> Option<usize> {
         let muted = self.ctx.theme.muted_foreground;
         let mut sorted = None;
-        let room = self.ctx.full_rect_of(table).map(|r| r.w);
+        let room = self.ctx.local_rect_of(table).map(|r| r.w);
         self.open(style, Content::Box);
         for (i, column) in columns.iter().enumerate() {
             let cell = column.cell(widths.get(i).copied().unwrap_or(-1.0));
@@ -1178,7 +1218,7 @@ impl Ui<'_> {
                 });
             }
             if column.resizable {
-                let edge = self.ctx.full_rect_of(outer);
+                let edge = self.ctx.local_rect_of(outer);
                 let handle = table.with(("resize", i));
                 if let Some(width) = self.resize_handle(handle, column.title, edge, room) {
                     widths[i] = width;
@@ -1230,7 +1270,7 @@ impl Ui<'_> {
         // Steps from the width shown, which is unknown until the column has been laid out.
         let mut stepped = None;
         if let Some(mut width) = edge.map(|r| r.w).filter(|_| focused) {
-            for &key in &self.ctx.input.keys {
+            for &key in self.ctx.input.widget_keys() {
                 width = match key {
                     Key::Left => (width - super::resizable::STEP).max(MIN_COLUMN),
                     Key::Right => width + super::resizable::STEP,
@@ -1260,7 +1300,7 @@ impl Ui<'_> {
             self.local_mut((id, "stepped"), || false, |kept| *kept = true);
             return stepped;
         }
-        let ((x, _), shown) = (self.ctx.input.pointer?, edge?.w);
+        let ((x, _), shown) = (self.ctx.local_pointer_for(id)?, edge?.w);
         // The column widens by as far as the pointer moves from where it grabbed, wherever the
         // column's left edge goes meanwhile.
         if self.ctx.input.pressed && self.ctx.hot == Some(id) {
@@ -1397,6 +1437,30 @@ impl<'a> TableRow<'_, 'a> {
         result
     }
 
+    /// The row's response, for what is built on a whole row, such as [`Ui::drag_out`]: its clicks,
+    /// hover and presses go to the table as they do without asking for it, and the table keeps
+    /// its selection and keys.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{DragOut, TableColumn};
+    /// # let paths = ["/tmp/a.txt", "/tmp/b.txt"];
+    /// # cpui::doctest::show(move |ui| {
+    /// let columns = [TableColumn::new("Name")];
+    /// ui.table(&columns, paths.len()).show(|row, i| {
+    ///     let response = row.response();
+    ///     row.cell(|ui| {
+    ///         ui.text(paths[i]).truncate();
+    ///         ui.drag_out(&response, || DragOut::files([paths[i]]));
+    ///     });
+    /// });
+    /// # });
+    /// ```
+    pub fn response(&self) -> Response {
+        self.hit
+    }
+
     /// Shows `text`, formatted only on hover, in a tooltip over this row.
     ///
     /// # Examples
@@ -1414,9 +1478,7 @@ impl<'a> TableRow<'_, 'a> {
     /// ```
     pub fn tooltip(&mut self, text: impl Display) {
         if self.hit.hovered {
-            let range = self.ui.push_text(text);
-            let hit = self.hit;
-            self.ui.tooltip_range(&hit, range, None, Side::Bottom, Align::Start, None);
+            self.ui.tooltip(&self.hit, text);
         }
     }
 

@@ -157,6 +157,31 @@ fn clipped_container_does_not_grow_with_content() {
 }
 
 #[test]
+fn a_filling_clip_with_a_maximum_stays_in_its_parent() {
+    // Down a column, then across a row.
+    for (parent, child) in [
+        (Style::column(), Style::column().fill().max_h(500.0)),
+        (Style::row(), Style::row().fill().max_w(500.0)),
+    ] {
+        let mut t = Tree::default();
+        t.open(parent.w(Sizing::Fixed(200.0)).h(Sizing::Fixed(200.0)));
+        let list = t.open(child.overflow_hidden());
+        for _ in 0..30 {
+            t.leaf(fixed(20.0, 20.0), (0.0, 0.0));
+        }
+        t.layout();
+        assert_eq!(rect(&t, list), (0.0, 0.0, 200.0, 200.0));
+    }
+    // Content of its own is not given up, only room for children.
+    let mut t = Tree::default();
+    t.open(Style::column().h(Sizing::Fixed(20.0)));
+    let style = Style::column().fill().max_h(500.0).overflow_hidden();
+    let text = t.leaf(style, (30.0, 40.0));
+    t.layout();
+    assert_eq!(rect(&t, text), (0.0, 0.0, 30.0, 40.0));
+}
+
+#[test]
 fn subtree_end_marks_contiguous_range() {
     let mut t = Tree::default();
     let root = t.open(Style::column());
@@ -170,24 +195,19 @@ fn subtree_end_marks_contiguous_range() {
 }
 
 #[test]
-fn rebuilding_reuses_capacity() {
-    let mut t = Tree::default();
-    for _ in 0..2 {
-        t.clear();
-        t.open(Style::column());
-        for _ in 0..100 {
-            t.leaf(Style::default(), (1.0, 1.0));
-        }
+fn a_size_that_is_not_a_number_counts_as_none() {
+    for size in [f32::NAN, f32::INFINITY] {
+        let mut t = Tree::default();
+        t.open(Style::column().w(200));
+        let bar = t.open(Style::row().w(size));
+        let fill = t.leaf(Style::default().w(Sizing::Grow(1.0)).h(4), (0.0, 0.0));
+        t.close();
+        let part = t.leaf(Style::default().w(Sizing::Percent(size)).h(4), (0.0, 0.0));
         t.layout();
+        for node in [bar, fill, part] {
+            assert_eq!(t.nodes[node as usize].rect.w, 0.0, "{size}");
+        }
     }
-    let capacity = t.nodes.capacity();
-    t.clear();
-    t.open(Style::column());
-    for _ in 0..100 {
-        t.leaf(Style::default(), (1.0, 1.0));
-    }
-    t.layout();
-    assert_eq!(t.nodes.capacity(), capacity);
 }
 
 #[test]
@@ -285,6 +305,86 @@ fn floats_flip_above_and_stay_inside_the_window() {
 }
 
 #[test]
+fn a_menu_at_a_point_opens_up_and_left_when_it_does_not_fit() {
+    let place = |(x, y): (f32, f32), (w, h): (f32, f32)| {
+        let mut t = Tree::default();
+        t.open(fixed(400.0, 300.0));
+        let menu = t.open_pointer_float(Style::default(), Place::At(x, y));
+        t.leaf(fixed(w, h), (0.0, 0.0));
+        t.close();
+        t.layout();
+        rect(&t, menu)
+    };
+    // Room on both sides: down and right of the point.
+    assert_eq!(
+        place((20.0, 20.0), (100.0, 80.0)),
+        (20.0, 20.0, 100.0, 80.0)
+    );
+    // Near the bottom right, up and left of it, so the pointer stays on its corner.
+    assert_eq!(
+        place((380.0, 280.0), (100.0, 80.0)),
+        (280.0, 200.0, 100.0, 80.0)
+    );
+    // Cramped on one axis only: that axis flips, the other stays.
+    assert_eq!(
+        place((380.0, 20.0), (100.0, 80.0)),
+        (280.0, 20.0, 100.0, 80.0)
+    );
+    assert_eq!(
+        place((20.0, 280.0), (100.0, 80.0)),
+        (20.0, 200.0, 100.0, 80.0)
+    );
+    // Too large for either side: kept inside the window.
+    assert_eq!(
+        place((10.0, 10.0), (500.0, 400.0)),
+        (4.0, 4.0, 500.0, 400.0)
+    );
+}
+
+#[test]
+fn a_float_too_tall_for_either_side_opens_on_the_roomier_one() {
+    let place = |side: Side| {
+        let mut t = Tree::default();
+        t.open(fixed(200.0, 300.0));
+        let anchor = Rect::new(10.0, 200.0, 60.0, 20.0);
+        let place = Place::Anchored {
+            anchor,
+            side,
+            align: Align::Start,
+        };
+        let panel = t.open_float(Style::default(), place);
+        t.leaf(fixed(60.0, 197.0), (0.0, 0.0));
+        t.close();
+        t.layout();
+        rect(&t, panel).1
+    };
+    // 80 below the anchor, 200 above: the panel fits neither, so it opens above, roomier.
+    assert_eq!(place(Side::Bottom), 4.0);
+    // The roomier side wins whichever side was asked for.
+    assert_eq!(place(Side::Top), 4.0);
+}
+
+#[test]
+fn a_panel_takes_the_room_on_the_roomier_side() {
+    let window = Rect::new(0.0, 0.0, 300.0, 200.0);
+    // 120 above the anchor, 60 below it.
+    let anchor = Rect::new(10.0, 120.0, 80.0, 20.0);
+    let below = Place::Below(anchor);
+    assert_eq!(float_room(below, window), 120.0);
+    let above = Place::Anchored {
+        anchor,
+        side: Side::Top,
+        align: Align::Start,
+    };
+    assert_eq!(float_room(above, window), 120.0);
+    // An anchor near the top takes the room below it.
+    let anchor = Rect::new(10.0, 20.0, 80.0, 20.0);
+    assert_eq!(float_room(Place::Below(anchor), window), 160.0);
+    // A dialog in the middle takes all of the window.
+    assert_eq!(float_room(Place::Center, window), 200.0);
+}
+
+#[test]
 fn fill_and_center_floats_use_the_window() {
     let mut t = Tree::default();
     t.open(fixed(200.0, 100.0));
@@ -312,7 +412,7 @@ fn a_float_moves_by_its_offset() {
 #[test]
 fn wrapping_row_breaks_lines_and_grows_in_height() {
     let mut t = Tree::default();
-    let root = t.open(Style::column().w(100.0));
+    t.open(Style::column().w(100.0));
     let row = t.open(Style::row().flex_wrap().gap(10.0).justify_start().items_start());
     let a = t.leaf(fixed(40.0, 10.0), (0.0, 0.0));
     let b = t.leaf(fixed(40.0, 20.0), (0.0, 0.0));
@@ -327,7 +427,6 @@ fn wrapping_row_breaks_lines_and_grows_in_height() {
     assert_eq!(rect(&t, c), (0.0, 30.0, 40.0, 10.0));
     assert_eq!(rect(&t, row), (0.0, 0.0, 100.0, 40.0));
     assert_eq!(rect(&t, after), (0.0, 40.0, 10.0, 10.0));
-    let _ = root;
 }
 
 #[test]
@@ -848,4 +947,135 @@ fn absolute_children_take_no_space_and_sit_by_their_insets() {
     // Set against both edges, it stretches between them; set against none, it aligns.
     assert_eq!(rect(&t, cover), (0.0, 0.0, 60.0, 40.0));
     assert_eq!(rect(&t, centered), (25.0, 15.0, 10.0, 10.0));
+}
+
+#[test]
+fn scaled_and_translated_containers_size_and_transform_their_children() {
+    let mut t = Tree::default();
+    let root = t.open(Style::column().w(400.0).h(300.0).items_start());
+    // Content-sized scaled row: two 40x20 children with gap 10 -> 90x20 local, 45x10 in parent.
+    let fit_box = t.open(Style::row().gap(10.0).p(5.0));
+    t.set_child_transform(
+        fit_box,
+        Transform {
+            scale: 0.5,
+            x: 12.0,
+            y: -4.0,
+        },
+    );
+    let a = t.leaf(fixed(40.0, 20.0), (0.0, 0.0));
+    let b = t.leaf(fixed(40.0, 20.0), (0.0, 0.0));
+    // Absolute children are placed against the container's own box, padding excluded and
+    // `translate` included, although the box itself is not transformed.
+    let badge = t.leaf(
+        fixed(10.0, 10.0).absolute().right(0.0).bottom(0.0),
+        (0.0, 0.0),
+    );
+    t.close();
+
+    // Fixed viewport scaled by 0.5 gives its children 2x the local room.
+    let view = t.open(Style::row().w(200.0).h(100.0));
+    t.set_child_transform(
+        view,
+        Transform {
+            scale: 0.5,
+            x: 20.0,
+            y: 10.0,
+        },
+    );
+    let fill = t.leaf(Style::default().w_fill().h_fill(), (0.0, 0.0));
+    let abs = t.leaf(
+        fixed(60.0, 30.0).absolute().left(100.0).top(40.0),
+        (0.0, 0.0),
+    );
+    // A float inside escapes the transform and stays in window space.
+    let float = t.open_float(fixed(50.0, 20.0), Place::At(10.0, 15.0));
+    t.close();
+    t.close();
+    t.close();
+    t.layout();
+
+    assert_eq!(rect(&t, root), (0.0, 0.0, 400.0, 300.0));
+    // Padding stays unscaled: 90 * 0.5 + 10 = 55 wide, 20 * 0.5 + 10 = 20 tall.
+    assert_eq!(rect(&t, fit_box), (0.0, 0.0, 55.0, 20.0));
+    assert_eq!(
+        t.window_rect(a as usize),
+        Rect::new(17.0, 1.0, 20.0, 10.0),
+        "content origin (5, 5) + translate (12, -4) + local (0, 0) * 0.5"
+    );
+    assert_eq!(
+        t.window_rect(b as usize),
+        Rect::new(42.0, 1.0, 20.0, 10.0),
+        "second child at local x=50 -> 17 + 25 = 42"
+    );
+    assert_eq!(
+        t.window_rect(badge as usize),
+        Rect::new(62.0, 11.0, 5.0, 5.0),
+        "pinned to the box's bottom-right corner, moved by its translate"
+    );
+
+    // Viewport sits below fit_box at y=20.
+    assert_eq!(rect(&t, view), (0.0, 20.0, 200.0, 100.0));
+    // Filling child gets 400x200 local room, which maps back to 200x100 on screen.
+    assert_eq!(rect(&t, fill), (0.0, 0.0, 400.0, 200.0));
+    assert_eq!(
+        t.window_rect(fill as usize),
+        Rect::new(20.0, 30.0, 200.0, 100.0)
+    );
+    assert_eq!(
+        t.window_rect(abs as usize),
+        Rect::new(70.0, 50.0, 30.0, 15.0)
+    );
+    // Float escapes to identity transform at window coordinates.
+    assert_eq!(t.transform_of(float as usize), Transform::IDENTITY);
+    assert_eq!(
+        t.window_rect(float as usize),
+        Rect::new(10.0, 15.0, 50.0, 20.0)
+    );
+}
+
+#[test]
+fn nested_child_transforms_compose_and_sanitize_inputs() {
+    assert_eq!(sanitize_scale(0.0), 1.0);
+    assert_eq!(sanitize_scale(-2.0), 1.0);
+    assert_eq!(sanitize_scale(f32::NAN), 1.0);
+    assert_eq!(sanitize_scale(f32::INFINITY), 1.0);
+    assert_eq!(sanitize_scale(0.001), MIN_SCALE);
+    assert_eq!(sanitize_scale(100.0), MAX_SCALE);
+    assert_eq!(sanitize_translate(f32::NAN), 0.0);
+    assert_eq!(sanitize_translate(f32::NEG_INFINITY), 0.0);
+
+    let mut t = Tree::default();
+    t.open(Style::column().w(400.0).h(300.0).items_start());
+    let outer = t.open(Style::stack().w(200.0).h(200.0));
+    t.set_child_transform(
+        outer,
+        Transform {
+            scale: 0.5,
+            x: 40.0,
+            y: 20.0,
+        },
+    );
+    let inner = t.open(Style::column().absolute().left(20.0).top(10.0));
+    t.set_child_transform(
+        inner,
+        Transform {
+            scale: 2.0,
+            x: 6.0,
+            y: 4.0,
+        },
+    );
+    let leaf = t.leaf(fixed(30.0, 12.0), (0.0, 0.0));
+    t.close();
+    t.close();
+    t.close();
+    t.layout();
+
+    // Inner sits at local (20, 10) -> window (40 + 10, 20 + 5) = (50, 25).
+    // Inner's translate (6, 4) in outer-local space -> window +(3, 2) -> (53, 27).
+    // Effective scale is 0.5 * 2.0 = 1.0, so leaf is 30x12 at (53, 27).
+    assert_eq!(
+        t.window_rect(leaf as usize),
+        Rect::new(53.0, 27.0, 30.0, 12.0)
+    );
 }

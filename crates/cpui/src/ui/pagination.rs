@@ -1,8 +1,6 @@
 //! Pagination: page controls for data shown a page at a time.
 
-use std::fmt::{self, Display, Formatter};
-
-use super::{Element, IconName, Kind, Response, Ui, Widget};
+use super::{Element, IconName, Kind, Pattern, Response, Ui, Widget};
 use crate::element::Content;
 use crate::locale::Locale;
 use crate::style::Style;
@@ -121,24 +119,23 @@ impl Widget for Pagination<'_> {
         ui.decoration(id, node);
         ui.nested(id, |ui| {
             if simple {
-                let before = previous(ui, locale, current == 0);
+                let (first, last) = (current == 0, current + 1 >= pages);
+                let before = previous(ui, locale, first);
                 ui.text(format_args!("{} / {}", current + 1, pages)).text_sm();
-                let after = next(ui, locale, current + 1 >= pages);
+                let after = next(ui, locale, last);
+                // Transfer only once the new page has built the enabled destination.
+                if first && ui.ctx.focus == Some(before.id) {
+                    ui.focus(&after);
+                } else if last && ui.ctx.focus == Some(after.id) {
+                    ui.focus(&before);
+                }
                 if before.clicked() {
                     *page = current.saturating_sub(1);
                     response.changed = true;
-                    // The previous button is disabled now: keep the keyboard on the next one.
-                    if *page == 0 {
-                        ui.focus(&after);
-                    }
                 }
                 if after.clicked() {
                     *page = current + 1;
                     response.changed = true;
-                    // The next button is disabled now: keep the keyboard on the previous one.
-                    if *page == pages - 1 {
-                        ui.focus(&before);
-                    }
                 }
             } else {
                 // Each button stands under a key of its own, so that its id and focus stay as
@@ -150,14 +147,14 @@ impl Widget for Pagination<'_> {
                     match item {
                         Item::Page(number) => {
                             let is_current = number == current;
-                            let label = PageLabel {
-                                pattern: if is_current {
+                            let label = page_label(
+                                if is_current {
                                     locale.current_page
                                 } else {
                                     locale.page
                                 },
-                                page: number,
-                            };
+                                number,
+                            );
                             let placed = ui.key(number, |ui| {
                                 let button = ui
                                     .button(format_args!("{}", number + 1))
@@ -211,10 +208,7 @@ impl Widget for Pagination<'_> {
         });
         ui.ctx.tree.close();
         let label = ui.push_text(locale.pagination);
-        let value = ui.push_text(PageLabel {
-            pattern: locale.page,
-            page: current,
-        });
+        let value = ui.push_text(page_label(locale.page, current));
         let disabled = ui.disabled;
         let access = ui.describe(id, node, accesskit::Role::Group);
         access.label = label;
@@ -254,19 +248,12 @@ fn next(ui: &mut Ui<'_>, locale: Locale, disabled: bool) -> Response {
     })
 }
 
-/// A page's name for assistive technology, from a pattern with `{page}`.
-struct PageLabel {
-    pattern: &'static str,
-    page: usize,
-}
-
-impl Display for PageLabel {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let number = self.page + 1;
-        match self.pattern.split_once("{page}") {
-            Some((before, after)) => write!(f, "{before}{number}{after}"),
-            None => write!(f, "{} {number}", self.pattern),
-        }
+/// A page's name for assistive technology.
+fn page_label(pattern: &'static str, page: usize) -> Pattern<usize> {
+    Pattern {
+        pattern,
+        hole: "{page}",
+        value: page + 1,
     }
 }
 

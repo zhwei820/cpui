@@ -36,6 +36,7 @@ fn a_range_measures_as_its_runs_with_their_padding() {
         runs: &runs,
         base: 0,
         font: Font::ui(SIZE),
+        whole: false,
     };
     let m = |s: &str| fonts.measure(Font::ui(SIZE), s);
     let whole = widths.width(text, 0..text.len());
@@ -61,6 +62,7 @@ fn a_tag_keeps_its_words_together_and_breaks_beside() {
         runs: &runs,
         base: 0,
         font: Font::ui(SIZE),
+        whole: false,
     };
     assert!(!widths.glued(4) && widths.glued(9) && !widths.glued(17));
     let tag = widths_of(&fonts, &runs, text, 4..17);
@@ -77,6 +79,7 @@ fn widths_of(fonts: &FontSystem, runs: &[Run], text: &str, range: std::ops::Rang
         runs,
         base: 0,
         font: Font::ui(SIZE),
+        whole: false,
     };
     widths.width(text, range)
 }
@@ -165,4 +168,85 @@ fn a_tab_reaches_its_stop_from_the_start_of_the_line_across_runs() {
     assert_eq!(pieces.last().unwrap().x, stop);
     let whole = widths_of(&fonts, &runs, text, 0..text.len());
     assert_eq!(whole, stop + fonts.measure(Font::ui(SIZE), "c"));
+}
+
+#[test]
+fn a_word_split_across_runs_of_one_font_is_shaped_as_one() {
+    let fonts = fonts();
+    // An Arabic word is laid out at its joined width whether it comes in one run or two of the
+    // same font, so its letters keep the forms they take within the word.
+    let word = "مرحبا";
+    let whole = {
+        let mut run = Run::new((0, word.len() as u32), RunKind::Text);
+        run.look.font = Font::ui(SIZE);
+        vec![run]
+    };
+    let expected: f32 = lay_out(&fonts, word, &whole, Direction::Rtl).iter().map(|p| p.w).sum();
+    for at in [2, 4, 6] {
+        let mut first = Run::new((0, at), RunKind::Text);
+        first.look.font = Font::ui(SIZE);
+        let mut second = Run::new((at, word.len() as u32), RunKind::Text);
+        second.look.font = Font::ui(SIZE);
+        let split: f32 = lay_out(&fonts, word, &[first, second], Direction::Rtl)
+            .iter()
+            .map(|p| p.w)
+            .sum();
+        assert!(
+            (split - expected).abs() < 0.01,
+            "split at {at}: {split} against {expected}"
+        );
+    }
+}
+
+#[test]
+fn a_cluster_split_across_runs_stays_whole_in_the_run_it_starts_in() {
+    let fonts = fonts();
+    let check = |dir, parts: &[&str], expected: &[(&str, u32)]| {
+        let text = parts.concat();
+        let mut to = 0;
+        let cuts: Vec<_> = (parts.iter())
+            .map(|part| {
+                to += part.len();
+                (to, RunKind::Text, 0.0)
+            })
+            .collect();
+        let pieces = lay_out(&fonts, &text, &runs(&text, &cuts), dir);
+        let pieces: Vec<_> = (pieces.iter())
+            .map(|p| (&text[p.text.0 as usize..p.text.1 as usize], p.run))
+            .collect();
+        assert_eq!(pieces, expected);
+    };
+    // A letter with its combining mark in the next run.
+    check(
+        Direction::Ltr,
+        &["ä", "é", "\u{308}ö"],
+        &[("ä", 0), ("é\u{308}", 1), ("ö", 2)],
+    );
+    // Right to left, where the run holding a cluster's first byte is on the right.
+    check(
+        Direction::Rtl,
+        &["ب", "\u{64e}ب"],
+        &[("ب", 1), ("ب\u{64e}", 0)],
+    );
+}
+
+#[test]
+fn neighbouring_groups_of_different_fonts_are_drawn_apart() {
+    let fonts = fonts();
+    let text = "与执行中";
+    let mut runs = runs(
+        text,
+        &[
+            (3, RunKind::Text, 0.0),
+            (6, RunKind::Text, 0.0),
+            (9, RunKind::Text, 0.0),
+            (12, RunKind::Text, 0.0),
+        ],
+    );
+    for run in &mut runs[..2] {
+        run.look.font = run.look.font.bold();
+    }
+    let pieces = lay_out(&fonts, text, &runs, Direction::Ltr);
+    let joined: Vec<_> = pieces.iter().map(|p| p.joined).collect();
+    assert_eq!(joined, [false, true, false, true]);
 }

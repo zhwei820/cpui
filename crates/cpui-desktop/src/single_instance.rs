@@ -5,11 +5,12 @@ mod platform;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use cpui::Waker;
 
 use crate::Error;
+use crate::mailbox::Mailbox;
 use platform::{Claim, Sent};
 
 /// How many times a launch tries again when the instance it found is gone by the time it knocks.
@@ -80,7 +81,8 @@ impl SingleInstance {
     /// [`Error::Unavailable`] when the system gives no place to keep the name, and
     /// [`Error::Unreachable`] when an instance holds it but does not take the arguments within
     /// a few seconds, as one that hangs, or that runs elevated on Windows when this process does
-    /// not. An application may run on regardless, losing the guarantee of one instance.
+    /// not, or on Windows when a user who is not an administrator took the name first, who is
+    /// sent nothing. An application may run on regardless, losing the guarantee of one instance.
     ///
     /// # Examples
     ///
@@ -100,6 +102,10 @@ impl SingleInstance {
 
     /// As [`SingleInstance::acquire`], handing over `args` in place of this process's own, such
     /// as the part of them that names what to open.
+    ///
+    /// The launch's activation token, which the desktop gives a program it starts in the
+    /// environment variable `XDG_ACTIVATION_TOKEN`, or else `DESKTOP_STARTUP_ID`, goes with
+    /// them; see [`Activation::activation_token`].
     ///
     /// # Errors
     ///
@@ -121,6 +127,15 @@ impl SingleInstance {
         args: impl IntoIterator<Item = A>,
     ) -> Result<Acquired, Error> {
         let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        SingleInstance::acquire_with_token(id, args, launch_token())
+    }
+
+    /// As [`SingleInstance::acquire_with`], handing over `token` as the launch's.
+    fn acquire_with_token(
+        id: &str,
+        args: Vec<OsString>,
+        token: Option<String>,
+    ) -> Result<Acquired, Error> {
         let mut message = None;
         let shared = Arc::new(Shared::default());
         for _ in 0..ATTEMPTS {
@@ -134,7 +149,7 @@ impl SingleInstance {
                 Claim::Taken => {
                     if message.is_none() {
                         let cwd = std::env::current_dir().unwrap_or_default();
-                        message = Some(message::encode(&cwd, &args)?);
+                        message = Some(message::encode(token.as_deref(), &cwd, &args)?);
                     }
                     if let Some(message) = &message
                         && platform::forward(id, message)? == Sent::Done
@@ -165,9 +180,7 @@ impl SingleInstance {
     /// # });
     /// ```
     pub fn wake_with(&self, waker: Waker) {
-        if let Ok(mut slot) = self.shared.waker.lock() {
-            slot.get_or_insert(waker);
-        }
+        self.shared.wake_with(waker);
     }
 
     /// Takes the launches that handed their arguments over since the last call, oldest first.
@@ -186,17 +199,12 @@ impl SingleInstance {
     /// }
     /// ```
     pub fn activations(&self) -> impl Iterator<Item = Activation> + use<> {
-        let taken = self
-            .shared
-            .queue
-            .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default();
-        taken.into_iter()
+        self.shared.take()
     }
 }
 
-/// A later launch's hand-over: what it was started with, and from where.
+/// A later launch's hand-over: what it was started with, and from where, and the token that lets
+/// the window it asks for come to the front.
 ///
 /// # Examples
 ///
@@ -215,6 +223,7 @@ impl SingleInstance {
 pub struct Activation {
     args: Vec<OsString>,
     cwd: PathBuf,
+    token: Option<String>,
 }
 
 impl Activation {
@@ -228,33 +237,39 @@ impl Activation {
     pub fn cwd(&self) -> &Path {
         &self.cwd
     }
+
+    /// The token the desktop gave the launch, as the user's own action, to bring this
+    /// application's window forward, if it gave one: the launcher's `XDG_ACTIVATION_TOKEN`, or
+    /// else `DESKTOP_STARTUP_ID`. Hand it to
+    /// [`AppControl::focus_window_with_token`](cpui::AppControl::focus_window_with_token), with
+    /// which a Wayland compositor that keeps a window from taking focus on its own raises the
+    /// window. It is good for one use, and for a short time.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{Window, AppControl};
+    /// use cpui_desktop::Activation;
+    ///
+    /// fn raise(app: &mut AppControl<'_>, activation: &Activation) {
+    ///     app.focus_window_with_token(Window::MAIN, activation.activation_token());
+    /// }
+    /// ```
+    pub fn activation_token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+}
+
+/// The token the desktop gave this process to start with, if any. A launch that is not the user's
+/// own, as one from a script, has none.
+fn launch_token() -> Option<String> {
+    ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|token| !token.is_empty()))
 }
 
 /// What the door of the instance fills, from its own thread, and the application empties.
-#[derive(Default)]
-pub(crate) struct Shared {
-    queue: Mutex<Vec<Activation>>,
-    waker: Mutex<Option<Waker>>,
-}
-
-impl std::fmt::Debug for Shared {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Shared").finish_non_exhaustive()
-    }
-}
-
-impl Shared {
-    /// Queues `activation` and requests a frame.
-    pub(crate) fn push(&self, activation: Activation) {
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.push(activation);
-        }
-        let waker = self.waker.lock().ok().and_then(|slot| slot.clone());
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
+pub(crate) type Shared = Mailbox<Activation>;
 
 /// The name of `id` in the system, as `cpui-` and 16 hex digits, whatever `id` holds: the same
 /// on every build, short enough for a socket's path. `scope` makes it the user's where the

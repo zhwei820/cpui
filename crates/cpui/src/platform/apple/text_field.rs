@@ -60,11 +60,11 @@ extern "C-unwind" fn changed(_this: *mut AnyObject, _cmd: Sel, field: *mut AnyOb
             if !text.is_empty() {
                 push(TextEvent::Commit(text));
             }
-            push(TextEvent::Preedit(String::new()));
+            push(TextEvent::Preedit(String::new(), None));
             let _: () = msg_send![field, setText: std::ptr::null::<AnyObject>()];
         } else {
             let preedit = rust_string(msg_send![field, textInRange: marked]);
-            push(TextEvent::Preedit(preedit));
+            push(TextEvent::Preedit(preedit, None));
         }
     }
 }
@@ -200,8 +200,10 @@ pub(crate) fn focus(
             let _: () = msg_send![field, setText: std::ptr::null::<AnyObject>()];
             let _: Bool = msg_send![field, resignFirstResponder];
             // winit's view regains first responder and shows the keyboard: resign it too.
-            let view: &AnyObject = msg_send![field, superview];
-            let _: Bool = msg_send![view, resignFirstResponder];
+            let view: *mut AnyObject = msg_send![field, superview];
+            if !view.is_null() {
+                let _: Bool = msg_send![view, resignFirstResponder];
+            }
             let _: () = msg_send![field, setText: std::ptr::null::<AnyObject>()];
         }
     }
